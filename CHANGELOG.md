@@ -8,6 +8,47 @@
 
 ## Deutsch
 
+### 1.3.1
+
+**„Sauber“ heißt jetzt: Jede gefundene Datei wurde geprüft**
+
+* Fehler vor, während und nach dem Scan fließen ins Ergebnis ein: abgebrochene
+  Dateierfassung, Fehler beim Zerlegen in Pakete, Pakete ohne Status, Dateien
+  ohne Ergebnis, nicht lesbare Dateien. Statt „sauber“ steht dann
+  „unvollständig“ (oder „fehlgeschlagen“) samt Gründen da, auch im Protokoll.
+* Eine Dateiliste, die sich nicht vollständig schreiben ließ, wird verworfen —
+  ein abgeschnittener Pfad hätte ein ganzer Ordner sein können.
+
+**Fehlerbehebungen**
+
+* Bei Dateien mit „SCAN SUMMARY“ im Namen wurde der Fund verschluckt.
+* Pfade wie `link/../ziel` führten auf das falsche Objekt. Gescannt wird jetzt
+  immer der physisch aufgelöste Pfad.
+* `EXCLUDE_PATHS`: `[`, `*`, `?` und `\` galten als Muster — `Musik[1]` schloss
+  `Musik1` aus. Einträge gelten jetzt wörtlich, Symlinks darin werden aufgelöst.
+* Ordner **innerhalb** von `/proc`, `/sys`, `/dev`, `/run` und `/snap` wurden bei
+  direkter Auswahl doch gescannt. Ausnahme ist `REMOVABLE_PATHS` (`/run/media`).
+* „Auch eingehängte Dateisysteme“ ließ USB-Laufwerke unter `/run/media` (Fedora,
+  Arch, openSUSE) aus.
+* Zähler: Verschobene, gelöschte und verschwundene Dateien zählten doppelt,
+  allgemeine Fehlermeldungen als Datei („3 von 2“); `Failed to open file` zählte
+  nicht als Lesefehler.
+* Startet der freshclam-Dienst nach dem Update nicht wieder, wird das gemeldet
+  und beim Beenden erneut versucht.
+* Ist der Quarantäneordner unbrauchbar, wird vor dem Scan auf „nur melden“
+  umgestellt; die Rechte fremder Dateien bleiben unverändert.
+* Zwei Scans in derselben Sekunde überschrieben sich das Protokoll. Ist es nicht
+  beschreibbar, wird das gemeldet.
+* Die Liste eines abgebrochenen Pakets wird nur noch genannt, wenn sie wirklich
+  gespeichert wurde.
+* Dateien mit Zeilenumbruch im Namen werden gezählt und genannt, statt als zwei
+  falsche Pfade in der Liste zu landen.
+
+**Neu**
+
+* Regressionstests für beide Sprachfassungen (`tests/run_tests.py`), auch in der
+  CI.
+
 ### 1.3.0
 
 **Neu**
@@ -69,6 +110,47 @@ Erste veröffentlichte Version.
 <a id="english"></a>
 
 ## English
+
+### 1.3.1
+
+**"Clean" now means: every file found was checked**
+
+* Errors before, during and after the scan are part of the result: aborted file
+  collection, errors while splitting into chunks, chunks without a status, files
+  without a result, unreadable files. Instead of "clean" the result is then
+  "incomplete" (or "failed") with the reasons, in the log as well.
+* A file list that could not be written completely is discarded — a truncated
+  path could have been an entire directory.
+
+**Bug fixes**
+
+* The detection was swallowed for files with "SCAN SUMMARY" in their name.
+* Paths such as `link/../target` led to the wrong object. The scan now always
+  uses the physically resolved path.
+* `EXCLUDE_PATHS`: `[`, `*`, `?` and `\` were treated as a pattern — `Music[1]`
+  excluded `Music1`. Entries are now literal, symlinks in them are resolved.
+* Directories **inside** `/proc`, `/sys`, `/dev`, `/run` and `/snap` were scanned
+  after all when chosen directly. The exception is `REMOVABLE_PATHS`
+  (`/run/media`).
+* "Also scan mounted filesystems" left out USB drives below `/run/media`
+  (Fedora, Arch, openSUSE).
+* Counters: moved, deleted and vanished files counted twice, general error
+  messages counted as a file ("3 of 2"); `Failed to open file` did not count as
+  a read error.
+* If the freshclam service does not start again after the update, this is
+  reported and retried on exit.
+* If the quarantine folder is unusable, the scan switches to "report only"
+  beforehand; permissions of unrelated files are left alone.
+* Two scans in the same second overwrote each other's log. If the log cannot be
+  written, this is reported.
+* The list of an aborted chunk is only mentioned if it was really saved.
+* Files with a line break in their name are counted and reported instead of
+  ending up in the list as two wrong paths.
+
+**New**
+
+* Regression tests for both language versions (`tests/run_tests.py`), also run
+  in CI.
 
 ### 1.3.0
 
