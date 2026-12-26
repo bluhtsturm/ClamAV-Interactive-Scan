@@ -15,7 +15,7 @@
 # beides sind keine Skriptfehler.
 set -uo pipefail
 
-VERSION="1.3.0"
+VERSION="1.3.1"
 
 # ---------------------------------------------------------------------------
 # Konfiguration
@@ -43,6 +43,8 @@ BATCH_TIMEOUT=28800
 # Nützlich z.B. für Wine-/Proton-/Steam-Bäume mit hunderttausenden
 # winzigen Dateien oder für Netzlaufwerke. Beispiel:
 #   EXCLUDE_PATHS=( /opt/wine-staging "$HOME/.wine" "$HOME/.steam" )
+# Einträge gelten wörtlich: "[", "*" oder "?" in einem Ordnernamen sind ganz
+# normale Zeichen. Symlinks darin werden aufgelöst.
 # Ein Scan, der INNERHALB eines ausgeschlossenen Pfads beginnt, scannt ihn
 # trotzdem — eine ausdrückliche Wahl hat Vorrang (gilt auch für
 # SNAPSHOT_PATHS und die Quarantäne).
@@ -52,8 +54,13 @@ EXCLUDE_PATHS=()
 # das ganze System pro Snapshot ein weiteres Mal zu scannen.
 SNAPSHOT_PATHS=( /.snapshots )
 
-# Pseudo-Dateisysteme, die nie gescannt werden dürfen.
+# Pseudo-Dateisysteme, die nie gescannt werden dürfen — auch dann nicht, wenn
+# der Scan direkt darin beginnen soll.
 PSEUDO_PATHS=( /proc /sys /dev /run /snap )
+
+# Die Ausnahme davon: Fedora, Arch und openSUSE hängen USB-Laufwerke unter
+# /run ein.
+REMOVABLE_PATHS=( /run/media )
 
 # Die Dienstnamen unterscheiden sich je nach Distribution:
 #   clamav-daemon / clamav-freshclam   Debian, Ubuntu, Arch (Upstream-Namen)
@@ -97,6 +104,7 @@ fi
 FRESHCLAM_UNIT=""        # der von uns gestoppte freshclam-Dienst (zum Neustart)
 QUARANTINE_DIR=""        # nur gesetzt, solange der aktuelle Scan die Quarantäne nutzt
 RESULTS_FILE=""
+WORK_DIR=""              # Temp-Verzeichnis des laufenden Scans, enthält die nächsten drei
 FILE_LIST=""
 CHUNK_DIR=""
 RC_FILE=""
@@ -106,14 +114,55 @@ CROSS_DEVICE=false
 THREADS=1
 SKIPPED_FILES=0          # nicht lesbar, daher nicht in der Dateiliste
 SKIPPED_DIRS=0
+SKIPPED_NAMES=0          # Zeilenumbruch im Namen: in einer Dateiliste unmöglich
+LIST_ERRORS=()           # was beim Erfassen sonst noch schiefging
 TERM_COLS=80
 COLS_CHECKED=-1
 LAST_DRAW=-1
 FIRST_RESULT_AT=-1       # SECONDS beim ersten Ergebnis (Basis der Schätzung)
 ACTIVE_EXCLUDES=()       # was build_file_list tatsächlich auslässt
 SAME_FS_ROOTS=()         # Btrfs-Subvolumes als zusätzliche Startpunkte
+MEDIA_ROOTS=()           # dasselbe für Wechselmedien unter einem Pseudo-Pfad
 
 check_command() { command -v "$1" >/dev/null 2>&1; }
+
+# is_below PFAD ORDNER  -> 0, wenn PFAD der ORDNER selbst ist oder darunter liegt
+is_below() {
+    case "$1/" in
+        "${2%/}"/*) return 0 ;;
+    esac
+    return 1
+}
+
+# physical_path PFAD  -> PFAD ohne Symlinks und ".." auf stdout. Der Pfad
+# muss nicht existieren.
+physical_path() { realpath -m -- "$1" 2>/dev/null || printf '%s\n' "$1"; }
+
+# new_file VAR NAME ENDUNG  -> legt eine leere Datei an, VAR = ihr Pfad
+# Im Home-Verzeichnis des Benutzers oder, falls das nicht beschreibbar ist, im
+# Temp-Verzeichnis. An einen schon vergebenen Namen wird "_2", "_3" ...
+# angehängt. noclobber (set -C) legt die Datei exklusiv an — zwei Sitzungen in
+# derselben Sekunde können so nie dieselbe erwischen.
+new_file() {
+    local dir n candidate
+    for dir in "$HOME_DIR" "${TMPDIR:-/tmp}"; do
+        for (( n = 1; n < 1000; n++ )); do
+            candidate="$dir/$2"
+            [ "$n" -gt 1 ] && candidate+="_$n"
+            candidate+=$3
+            if [ ! -e "$candidate" ] && [ ! -L "$candidate" ]; then
+                if ( set -C; : > "$candidate" ) 2>/dev/null; then
+                    printf -v "$1" '%s' "$candidate"
+                    return 0
+                fi
+                # Immer noch nicht da? Dann war niemand schneller, sondern
+                # das Verzeichnis ist schlicht nicht beschreibbar.
+                [ -e "$candidate" ] || [ -L "$candidate" ] || break
+            fi
+        done
+    done
+    return 1
+}
 
 # Führt einen Befehl mit root-Rechten aus — direkt, wenn wir schon root sind,
 # sonst über sudo oder doas (verbreitet bei Alpine, Void oder Minimal-
@@ -176,10 +225,8 @@ kill_workers() {
 # sonst sammeln sich bei mehreren Scans pro Sitzung Temporärdateien an und
 # ältere Protokolle bleiben root-eigen liegen.
 finish_scan() {
-    [ -n "$FILE_LIST" ] && rm -f "$FILE_LIST"
-    [ -n "$CHUNK_DIR" ] && rm -rf "$CHUNK_DIR"
-    [ -n "$RC_FILE" ]   && rm -f "$RC_FILE"
-    FILE_LIST=""; CHUNK_DIR=""; RC_FILE=""
+    [ -n "$WORK_DIR" ] && rm -rf -- "$WORK_DIR"
+    WORK_DIR=""; FILE_LIST=""; CHUNK_DIR=""; RC_FILE=""
 
     # Logdatei dem echten Benutzer übergeben, nicht root
     if [ "$EUID" -eq 0 ] && [ -n "$RESULTS_FILE" ] && [ -f "$RESULTS_FILE" ]; then
@@ -197,9 +244,16 @@ cleanup() {
     printf '%s' "$SHOW"          # Cursor wieder sichtbar machen
     kill_workers
 
-    # freshclam-Dienst wieder starten, falls wir ihn gestoppt haben
+    # Noch gesetzt: Abbruch während des Updates, oder der erste Neustart
+    # ist fehlgeschlagen
     if [ -n "$FRESHCLAM_UNIT" ]; then
-        as_root systemctl start "$FRESHCLAM_UNIT" >/dev/null 2>&1
+        local unit=$FRESHCLAM_UNIT
+        if restart_freshclam; then
+            echo "$unit läuft wieder."
+        else
+            echo "${RED}$unit bleibt aus — Signaturen werden nicht mehr automatisch aktualisiert.${RESET}"
+            echo "Von Hand starten (als root): systemctl start $unit"
+        fi
     fi
 
     finish_scan
@@ -298,6 +352,21 @@ fi
 # Signaturen aktualisieren
 # ---------------------------------------------------------------------------
 
+# Startet den freshclam-Dienst wieder, falls wir ihn gestoppt haben. Die Unit
+# wird erst nach erfolgreichem Start vergessen — sonst versucht cleanup() es
+# beim Beenden noch einmal, und ein ausgefallener Dienst bleibt nicht
+# unbemerkt.
+restart_freshclam() {
+    local err
+    [ -n "$FRESHCLAM_UNIT" ] || return 0
+    if err=$(as_root systemctl start "$FRESHCLAM_UNIT" 2>&1); then
+        FRESHCLAM_UNIT=""
+        return 0
+    fi
+    echo "${YELLOW}Warnung:${RESET} $FRESHCLAM_UNIT konnte nicht wieder gestartet werden${err:+: $err}"
+    return 1
+}
+
 update_signatures() {
     local unit
     echo
@@ -307,7 +376,12 @@ update_signatures() {
     for unit in "${FRESHCLAM_UNITS[@]}"; do
         systemctl is-active --quiet "$unit" 2>/dev/null || continue
         echo "Stoppe $unit für die Dauer des Updates ..."
-        as_root systemctl stop "$unit" && FRESHCLAM_UNIT=$unit
+        # Die Unit zuerst merken: Strg+C kann mitten ins Stoppen fallen.
+        FRESHCLAM_UNIT=$unit
+        if ! as_root systemctl stop "$unit" &&
+           systemctl is-active --quiet "$unit" 2>/dev/null; then
+            FRESHCLAM_UNIT=""          # wurde gar nicht gestoppt
+        fi
         break
     done
 
@@ -316,10 +390,7 @@ update_signatures() {
         echo "${YELLOW}Warnung:${RESET} Update fehlgeschlagen — es wird mit den vorhandenen Signaturen gescannt."
     fi
 
-    if [ -n "$FRESHCLAM_UNIT" ]; then
-        as_root systemctl start "$FRESHCLAM_UNIT" >/dev/null 2>&1
-        FRESHCLAM_UNIT=""
-    fi
+    restart_freshclam || echo "Beim Beenden des Skripts folgt ein weiterer Versuch."
 }
 
 # ---------------------------------------------------------------------------
@@ -391,7 +462,7 @@ select_external_drive() {
 
     local drives=()
     # -print0 + mapfile -d '': verträgt Leerzeichen und Sonderzeichen im Namen
-    mapfile -t -d '' drives < <(find "$media_path" -mindepth 1 -maxdepth 1 -type d -print0)
+    mapfile -t -d '' drives < <(find -H "$media_path" -mindepth 1 -maxdepth 1 -type d -print0)
 
     if [ "${#drives[@]}" -eq 0 ]; then
         echo "Keine eingehängten Laufwerke unter $media_path gefunden."
@@ -403,7 +474,7 @@ select_external_drive() {
     local d PS3="Auswahl: "
     select d in "${drives[@]}" "Abbrechen"; do
         [ "${d:-}" = "Abbrechen" ] && return 1
-        if [ -n "${d:-}" ]; then SCAN_PATH="$d"; return 0; fi
+        if [ -n "${d:-}" ]; then SCAN_PATH=$(physical_path "$d"); return 0; fi
         echo "Ungültige Auswahl."
     done
     # select endet nur bei EOF
@@ -411,7 +482,7 @@ select_external_drive() {
 }
 
 select_custom_path() {
-    local input
+    local input resolved
     input=$(ask_line "Pfad eingeben: ")
     [ -n "$input" ] || return 1
 
@@ -433,16 +504,39 @@ select_custom_path() {
         return 1
     fi
 
-    # Pfad absolut machen: clamscan gibt jeden Pfad genau so aus, wie er in
-    # der Dateiliste steht, und die Auswertung erkennt nur Zeilen, die mit
-    # "/" beginnen — bei einem relativen Pfad würde nichts gezählt.
-    # Symlinks werden bewusst NICHT aufgelöst (-s), damit EXCLUDE_PATHS
-    # weiterhin greifen.
-    case "$input" in
-        /*) ;;
-        *)  input="$PWD/$input" ;;
-    esac
-    SCAN_PATH=$(realpath -s -- "$input" 2>/dev/null) || SCAN_PATH=$input
+    # Ab hier wird mit dem physischen Pfad gearbeitet:
+    #   * Er ist absolut. clamscan gibt jeden Pfad genau so aus, wie er in der
+    #     Dateiliste steht, und die Auswertung erkennt nur Zeilen, die mit "/"
+    #     beginnen.
+    #   * Er bezeichnet das Objekt, das gemeint war. Bei "link/../x" folgt der
+    #     Kernel erst dem Link und geht von dessen ZIEL aus nach oben; "link/.."
+    #     nur aus dem Text zu streichen (realpath -s) kann ganz woanders landen.
+    #   * Ausschlüsse lassen sich nicht über einen Symlink umgehen.
+    if ! resolved=$(realpath -e -- "$input" 2>/dev/null) || [ ! "$resolved" -ef "$input" ]; then
+        echo "Pfad lässt sich nicht auflösen: $input"
+        return 1
+    fi
+    SCAN_PATH=$resolved
+    if [ "$SCAN_PATH" != "$input" ] && [ "$SCAN_PATH" != "${input%/}" ]; then
+        echo "Aufgelöst zu: $SCAN_PATH"
+    fi
+    return 0
+}
+
+# find kann keinen Ordner auslassen, unter dem es bereits startet. Die Regel
+# "Pseudo-Dateisysteme nie scannen" muss daher auf den Startpunkt selbst
+# angewandt werden.
+scan_path_allowed() {
+    local p
+    for p in "${REMOVABLE_PATHS[@]}"; do
+        is_below "$SCAN_PATH" "$(physical_path "$p")" && return 0
+    done
+    for p in "${PSEUDO_PATHS[@]}"; do
+        if is_below "$SCAN_PATH" "$(physical_path "$p")"; then
+            echo "${YELLOW}$SCAN_PATH wird nicht gescannt:${RESET} $p ist ein Pseudo-Dateisystem (siehe PSEUDO_PATHS)."
+            return 1
+        fi
+    done
     return 0
 }
 
@@ -533,19 +627,23 @@ draw_progress_bar() {
 #     läuft es in /proc/kcore und bleibt dort hängen.
 #   * Die Liste liefert zugleich die Gesamtzahl für die Prozentanzeige,
 #     ein zweiter Verzeichnisdurchlauf entfällt.
-# Setzt ACTIVE_EXCLUDES: Pseudo-Dateisysteme immer, alles andere
-# (EXCLUDE_PATHS, SNAPSHOT_PATHS, die eigene Quarantäne — ihr Inhalt würde
-# sonst bei jedem Scan erneut gemeldet) nur, wenn der Scan nicht darin
-# beginnt.
+# Setzt ACTIVE_EXCLUDES: Pseudo-Dateisysteme, EXCLUDE_PATHS, SNAPSHOT_PATHS und
+# die eigene Quarantäne (ihr Inhalt würde sonst bei jedem Scan erneut
+# gemeldet). Beginnt der Scan in einem davon, hat die ausdrückliche Wahl
+# Vorrang — bei Pseudo-Dateisystemen hat scan_path_allowed nur Wechselmedien
+# durchgelassen.
 collect_excludes() {
     local p
-    ACTIVE_EXCLUDES=( "${PSEUDO_PATHS[@]}" "$FILE_LIST" )
-    for p in "${EXCLUDE_PATHS[@]}" "${SNAPSHOT_PATHS[@]}" "$QUARANTINE_PATH"; do
-        p=${p%/}                       # find gibt Pfade ohne abschließenden / aus
+    ACTIVE_EXCLUDES=()
+    for p in "$WORK_DIR" "${PSEUDO_PATHS[@]}" "${EXCLUDE_PATHS[@]}" \
+             "${SNAPSHOT_PATHS[@]}" "$QUARANTINE_PATH"; do
         [ -n "$p" ] || continue
-        case "$SCAN_PATH/" in
-            "$p"/*) continue ;;        # Scan beginnt darin: ausdrückliche Wahl hat Vorrang
-        esac
+        # SCAN_PATH ist physisch, find meldet also nur physische Pfade. Ein
+        # Ausschluss, der über einen Symlink führt, würde nie passen.
+        p=$(physical_path "$p")
+        p=${p%/}
+        [ -n "$p" ] || continue
+        is_below "$SCAN_PATH" "$p" && continue
         ACTIVE_EXCLUDES+=( "$p" )
     done
 }
@@ -555,11 +653,21 @@ collect_excludes() {
 path_is_excluded() {
     local p
     for p in "${ACTIVE_EXCLUDES[@]}"; do
-        case "$1/" in
-            "$p"/*) return 0 ;;
-        esac
+        is_below "$1" "$p" && return 0
     done
     return 1
+}
+
+# glob_escape VAR TEXT  -> VAR = TEXT als Muster, das nur auf sich selbst passt
+# find -path erwartet ein Muster: Ohne das hier träfe "Musik[1]" nicht den
+# Ordner dieses Namens, sondern "Musik1".
+glob_escape() {
+    local e=$2
+    e=${e//\\/\\\\}
+    e=${e//\*/\\*}
+    e=${e//\?/\\?}
+    e=${e//\[/\\[}
+    printf -v "$1" '%s' "$e"
 }
 
 # Auf Btrfs hat jedes Subvolume eine eigene Gerätenummer — "-xdev" hält
@@ -606,91 +714,221 @@ find_same_fs_mounts() {
 
 build_file_list() {
     local -a find_opts=() prune=()
-    local p counts
+    local p counts line find_rc explained=false
 
     collect_excludes
-    SAME_FS_ROOTS=()
+    SAME_FS_ROOTS=(); MEDIA_ROOTS=(); LIST_ERRORS=()
     if [ "$CROSS_DEVICE" = false ]; then
         # Mit -xdev bleibt der Scan auf dem Dateisystem von SCAN_PATH —
         # plus dessen eingehängten Btrfs-Subvolumes (siehe find_same_fs_mounts).
         find_opts+=( -xdev )
         find_same_fs_mounts
+    else
+        # Zu den "eingehängten Dateisystemen" gehören USB-Laufwerke. Wo sie
+        # unter dem ausgeschlossenen /run liegen, brauchen sie einen eigenen
+        # Startpunkt.
+        for p in "${REMOVABLE_PATHS[@]}"; do
+            p=$(physical_path "$p")
+            [ -d "$p" ] && is_below "$p" "$SCAN_PATH" && path_is_excluded "$p" &&
+                MEDIA_ROOTS+=( "$p" )
+        done
     fi
 
     for p in "${ACTIVE_EXCLUDES[@]}"; do
-        [ -n "$p" ] || continue
+        glob_escape p "$p"
         prune+=( -path "$p" -o )
     done
     # letztes "-o" wieder entfernen
     unset 'prune[${#prune[@]}-1]'
 
-    # Ein Durchlauf, drei Ergebnisse:
+    # Ein Durchlauf, mehrere Ergebnisse:
     #   * lesbare Dateien                   -> in die Dateiliste (-fprint)
-    #   * nicht lesbare Dateien und Ordner  -> je eine "f"/"d"-Zeile auf
-    #     stdout, die gezählt wird, damit die Zusammenfassung sagen kann,
-    #     wie viel übersprungen wurde
-    # -H: Ist SCAN_PATH selbst ein Symlink, wird ihm gefolgt (nur dem Startpunkt).
-    counts=$(find -H "$SCAN_PATH" "${SAME_FS_ROOTS[@]}" "${find_opts[@]}" \
-                  \( "${prune[@]}" \) -prune -o \
-                  -type d \( ! -readable -o ! -executable \) -printf 'd\n' -prune -o \
-                  -type f \( -readable -fprint "$FILE_LIST" -o -printf 'f\n' \) \
-                  2>/dev/null |
-             awk '{ n[$0]++ } END { printf "%d %d\n", n["f"], n["d"] }')
-    read -r SKIPPED_FILES SKIPPED_DIRS <<< "$counts"
+    #   * nicht lesbare Dateien und Ordner  -> je eine "f"/"d"-Zeile auf stdout
+    #   * Namen mit Zeilenumbruch           -> eine "n"-Zeile; in einer
+    #     Dateiliste würden daraus zwei falsche Pfade
+    # Die Zeilen werden gezählt, damit die Zusammenfassung sagen kann, wie viel
+    # übersprungen wurde.
+    # LC_ALL=C: Die Fehlermeldungen von find werden unten ausgewertet.
+    counts=$(
+        {
+            LC_ALL=C find -H "$SCAN_PATH" "${SAME_FS_ROOTS[@]}" "${MEDIA_ROOTS[@]}" "${find_opts[@]}" \
+                \( "${prune[@]}" \) -prune -o \
+                -type d \( ! -readable -o ! -executable \) -printf 'd\n' -prune -o \
+                -type f -path $'*\n*' -printf 'n\n' -o \
+                -type f \( -readable -fprint "$FILE_LIST" -o -printf 'f\n' \) \
+                2> "$WORK_DIR/find.err"
+            printf 'rc=%d\n' "$?"
+        } | awk '/^rc=/ { rc = substr($0, 4); next }
+                 { n[$0]++ }
+                 END { printf "%d %d %d %s\n", n["f"], n["d"], n["n"], rc }'
+    )
+    read -r SKIPPED_FILES SKIPPED_DIRS SKIPPED_NAMES find_rc <<< "$counts"
     [[ "$SKIPPED_FILES" =~ ^[0-9]+$ ]] || SKIPPED_FILES=0
     [[ "$SKIPPED_DIRS"  =~ ^[0-9]+$ ]] || SKIPPED_DIRS=0
+    [[ "$SKIPPED_NAMES" =~ ^[0-9]+$ ]] || SKIPPED_NAMES=0
+
+    # Auf einem laufenden System kommt find selten ganz ohne Beanstandung
+    # durch, sein Exit-Code allein sagt also wenig. Entscheidend ist der Grund.
+    while IFS= read -r line; do
+        explained=true
+        case "$line" in
+            ""|"find: warning: "*|*": No such file or directory")
+                : # während des Durchlaufs verschwunden — nichts mehr zu scannen
+                ;;
+            *": Permission denied")
+                # Typischerweise FUSE-Mounts anderer Benutzer (sshfs, AppImages),
+                # in die nicht einmal root sehen darf. Mit -xdev gehören sie
+                # ohnehin nicht zum Umfang.
+                p=${line#find: ?}; p=${p%?: Permission denied}
+                [ "$CROSS_DEVICE" = false ] &&
+                    findmnt -rn -M "$p" >/dev/null 2>&1 && continue
+                SKIPPED_DIRS=$(( SKIPPED_DIRS + 1 ))
+                ;;
+            *)  # Lesefehler, kein Platz mehr für die Liste, ...
+                LIST_ERRORS+=( "${line#find: }" )
+                ;;
+        esac
+    done < "$WORK_DIR/find.err"
+    if [ "${find_rc:-}" != 0 ] && [ "$explained" = false ]; then
+        LIST_ERRORS+=( "find endete mit Exit-Code ${find_rc:-?}" )
+    fi
+    [ -e "$SCAN_PATH" ] || LIST_ERRORS+=( "'$SCAN_PATH' existiert nicht mehr" )
 }
 
 # ---------------------------------------------------------------------------
 # Auswertung der Scannerausgabe (gemeinsam für beide Scan-Pfade)
 # ---------------------------------------------------------------------------
 
-# Wertet eine Ausgabezeile von clamscan/clamdscan aus.
+# Ordnet eine Ausgabezeile von clamscan/clamdscan ein.
 #   $1 = die Zeile (CR bereits entfernt), $2 = ihre Quelle (Paketdatei oder
 #        "serial"), damit der Zusammenfassungsblock je Quelle getrennt
 #        verfolgt wird.
-# Ändert scanned/infected/errors/last_file/IN_SUMMARY aus perform_scan
+# Setzt LINE_PATH (die betroffene Datei, falls es eine gibt) und LINE_KIND:
+#   ok       eine Datei ist fertig, nichts gefunden
+#   found    eine Datei ist fertig, Fund
+#   error    eine Datei ist fertig, konnte aber nicht geprüft werden
+#   detail   gehört zu einer schon gezählten Datei, oder unbekannt
+#   problem  Fehlermeldung zum Scan als Ganzem, nicht zu einer Datei
+#   notice   unsere eigene Meldung über ein abgebrochenes Paket
+#   ignore   Vorlauf-, Status- und Zusammenfassungszeilen
+# Je Datei ist genau eine Zeile "ok", "found" oder "error" — nur so stimmt
+# "geprüft X von Y". IN_SUMMARY und LAST_PATH gehören perform_scan
 # (Bash-Scoping: eine Funktion sieht die "local"-Variablen aller
 # Funktionen, aus denen heraus sie aufgerufen wurde).
-handle_output_line() {
+classify_line() {
     local line=$1 src=$2
+    LINE_KIND=ignore; LINE_PATH=""
+    # Der Zeilenanfang ist wichtig: Eine Datei kann "SCAN SUMMARY" im NAMEN
+    # tragen, und ihr Fund darf nicht verschluckt werden.
     case "$line" in
-        *"SCAN SUMMARY"*) IN_SUMMARY[$src]=true;  return ;;
-        "Time:"*)         IN_SUMMARY[$src]=false; return ;;
-        /*:\ *)           IN_SUMMARY[$src]=false ;;
+        -*"SCAN SUMMARY"*) IN_SUMMARY[$src]=true;  return ;;
+        "Time:"*)          IN_SUMMARY[$src]=false; return ;;
+        /*:\ *)            IN_SUMMARY[$src]=false ;;
     esac
     [ "${IN_SUMMARY[$src]:-false}" = true ] && return
 
     case "$line" in
-        *"PAKET-ABBRUCH ("*|"Stehengeblieben bei:"*|"Komplette Paketliste"*)
-            printf '\r%s%s%s%s\n' "$CLREOL" "$YELLOW" "$line" "$RESET"
-            printf '%s\n' "$line" >> "$RESULTS_FILE"
-            ;;
+        "PAKET-ABBRUCH ("*|"Stehengeblieben bei:"*|"Komplette Paketliste"*)
+            LINE_KIND=notice ;;
         # Reguläre Ergebnisse zuerst: Eine Datei, die "ERROR" oder
         # "Can't open" bloß im NAMEN trägt, darf nicht als Lesefehler zählen.
-        /*": OK"|/*": Empty file")
-            last_file=${line%: *}
-            scanned=$(( scanned + 1 ))
+        /*": OK"|/*": Empty file"|/*": Excluded"|/*": Symbolic link"|/*": Not supported file type")
+            LINE_KIND=ok;    LINE_PATH=${line%: *} ;;
+        /*": "*" FOUND")
+            LINE_KIND=found; LINE_PATH=${line%: *} ;;
+        # Was --move und --remove mit einem eben gemeldeten Fund gemacht haben
+        /*": moved to '"*|/*": Removed.")
+            LINE_KIND=detail ;;
+        # Alles andere zu einer einzelnen Datei ist ein Fehler: "Access denied",
+        # "Failed to open file", "No such file or directory", "... ERROR"
+        /*": "*)
+            LINE_KIND=error; LINE_PATH=${line%: *} ;;
+        "WARNING: /"*": "*)
+            LINE_KIND=error; LINE_PATH=${line#WARNING: }; LINE_PATH=${LINE_PATH%: *} ;;
+        "ERROR: Can't access file /"*)
+            LINE_KIND=error; LINE_PATH=${line#"ERROR: Can't access file "} ;;
+        ERROR*|"WARNING: Can't "*)
+            LINE_KIND=problem ;;
+        # Der Ladebalken für die Datenbank beginnt mit einer Escape-Sequenz
+        $'\e'*|LibClamAV*|WARNING*|Loading*|"Session terminated"*|"Start Date:"*|"End Date:"*|"")
             ;;
-        *" FOUND")
-            scanned=$(( scanned + 1 )); infected=$(( infected + 1 ))
-            printf '\r%s%s%s%s\n' "$CLREOL" "$RED" "$line" "$RESET"
-            printf '%s\n' "$line" >> "$RESULTS_FILE"
-            ;;
-        *ERROR*|*"Access denied"*|*"Can't open"*|*"Can't access"*)
-            # Auch nicht lesbare Dateien sind abgearbeitet — sonst erreicht
-            # der Balken nie 100 %.
-            scanned=$(( scanned + 1 )); errors=$(( errors + 1 ))
-            printf '%s\n' "$line" >> "$RESULTS_FILE"
-            ;;
-        LibClamAV*|WARNING*|Loading*|"Session terminated"*|"")
-            : # Vorlauf- und Statusmeldungen ignorieren
-            ;;
-        /*:\ *)
-            last_file=${line%: *}
-            scanned=$(( scanned + 1 ))
+        *)  LINE_KIND=detail ;;
+    esac
+
+    # clamscan meldet eine verschwundene Datei doppelt: "X: No such file or
+    # directory" und "WARNING: X: Can't access file".
+    if [ "$LINE_KIND" = error ] && [ "$LINE_PATH" = "${LAST_PATH[$src]:-}" ]; then
+        LINE_KIND=detail
+    elif [ -n "$LINE_PATH" ]; then
+        LAST_PATH[$src]=$LINE_PATH
+    fi
+}
+
+# Zählt, zeigt und protokolliert eine Ausgabezeile (Parameter wie bei
+# classify_line). Ändert scanned/infected/errors/problems/last_file/log_ok aus
+# perform_scan.
+handle_output_line() {
+    local line=$1 color="" show=false
+    classify_line "$line" "$2"
+
+    case "$LINE_KIND" in
+        ignore) return ;;
+        found)  infected=$(( infected + 1 )); color=$RED; show=true ;;
+        error)  errors=$(( errors + 1 )) ;;
+        notice) color=$YELLOW; show=true ;;
+        problem)
+            problems=$(( problems + 1 )); color=$YELLOW
+            # Ein abgestürzter clamd erzeugt eine Meldung pro Datei: Auf dem
+            # Bildschirm genügen die ersten, der Rest steht im Protokoll. Ein
+            # Fund, der sich nicht verschieben oder löschen ließ, wird aber
+            # immer angezeigt.
+            case "$line" in
+                "ERROR: Can't "*) show=true ;;
+                *) [ "$problems" -le 3 ] && show=true ;;
+            esac
             ;;
     esac
+    case "$LINE_KIND" in
+        ok|found|error) scanned=$(( scanned + 1 )); last_file=$LINE_PATH ;;
+    esac
+    [ "$LINE_KIND" = ok ] && return
+
+    [ "$show" = true ] && printf '\r%s%s%s%s\n' "$CLREOL" "$color" "$line" "$RESET"
+    printf '%s\n' "$line" >> "$RESULTS_FILE" 2>/dev/null || log_ok=false
+}
+
+# ---------------------------------------------------------------------------
+# Quarantäne
+# ---------------------------------------------------------------------------
+
+# Legt den Quarantäneordner an und prüft, ob er wirklich benutzbar ist. Mit
+# einem unbrauchbaren --move-Ziel verweigert ClamAV den kompletten Scan — das
+# muss vor dem Scan feststehen und nicht erst nach dem Erfassen von einigen
+# 100.000 Dateien.
+prepare_quarantine() {
+    local dir=$QUARANTINE_PATH probe
+    if [ ! -d "$dir" ]; then
+        if [ -e "$dir" ] || [ -L "$dir" ]; then
+            echo "${YELLOW}$dir existiert, ist aber kein Verzeichnis.${RESET}"
+            return 1
+        fi
+        mkdir -p -- "$dir" 2>/dev/null ||
+            { as_root mkdir -p -- "$dir" && as_root chown "$EUID" -- "$dir"; }
+    fi
+    # Hinter einem Symlink (Quarantäne auf einer anderen Platte) sind die
+    # Rechte Sache des Benutzers — als root würden wir sonst einen fremden
+    # Ordner verändern.
+    if [ ! -L "$dir" ]; then
+        chmod 700 -- "$dir" 2>/dev/null || as_root chmod 700 -- "$dir"
+        [ "$EUID" -eq 0 ] && chown "$APP_USER:" -- "$dir" 2>/dev/null
+    fi
+    # Nur dieser Test erfasst auch schreibgeschützte und volle Dateisysteme
+    if ! probe=$(mktemp "$dir/.write_test.XXXXXX" 2>/dev/null); then
+        echo "${YELLOW}$dir ist nicht beschreibbar.${RESET}"
+        return 1
+    fi
+    rm -f -- "$probe"
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -701,8 +939,7 @@ perform_scan() {
     local flags=() use_clamdscan=false total=0 ans action confirm
 
     # Zustand eines vorherigen Scans in dieser Sitzung zurücksetzen
-    QUARANTINE_DIR=""; RESULTS_FILE=""; SKIPPED_FILES=0; SKIPPED_DIRS=0
-    FIRST_RESULT_AT=-1; SAME_FS_ROOTS=()
+    QUARANTINE_DIR=""; RESULTS_FILE=""; FIRST_RESULT_AT=-1
 
     update_signatures
 
@@ -715,12 +952,13 @@ perform_scan() {
     action=$(ask_line "Auswahl [1]: ")
     case "${action:-1}" in
         2)
-            QUARANTINE_DIR="$QUARANTINE_PATH"
-            mkdir -p "$QUARANTINE_DIR" 2>/dev/null || as_root mkdir -p "$QUARANTINE_DIR"
-            chmod 700 "$QUARANTINE_DIR" 2>/dev/null || as_root chmod 700 "$QUARANTINE_DIR"
-            [ "$EUID" -eq 0 ] && chown "$APP_USER:" "$QUARANTINE_DIR" 2>/dev/null
-            flags+=( "--move=$QUARANTINE_DIR" )
-            echo "Funde werden nach $QUARANTINE_DIR verschoben."
+            if prepare_quarantine; then
+                QUARANTINE_DIR="$QUARANTINE_PATH"
+                flags+=( "--move=$QUARANTINE_DIR" )
+                echo "Funde werden nach $QUARANTINE_DIR verschoben."
+            else
+                echo "Quarantäne nicht verfügbar — es wird nur gemeldet."
+            fi
             ;;
         3)
             echo
@@ -813,42 +1051,100 @@ perform_scan() {
     fi
 
     # --- Dateiliste ----------------------------------------------------------
-    FILE_LIST=$(mktemp)
+    if ! WORK_DIR=$(mktemp -d) || ! : > "$WORK_DIR/files"; then
+        echo "${RED}Das Temp-Verzeichnis ist nicht beschreibbar. Abbruch.${RESET}"
+        return 1
+    fi
+    FILE_LIST="$WORK_DIR/files"
     echo
     echo "Erfasse Dateien (kann bei großen Volumes dauern) ..."
     build_file_list
+
+    # Eine Liste, die mitten in einem Pfad endet, ist unbrauchbar: Der Rest des
+    # Pfads kann der Name eines Ordners sein, und ClamAV würde alles darin
+    # scannen (und verschieben oder löschen).
+    if [ -n "$(tail -c 1 "$FILE_LIST" 2>&1)" ]; then
+        echo "${RED}Die Dateiliste ließ sich nicht vollständig schreiben (Temp-Verzeichnis voll?) — es wurde nichts gescannt.${RESET}"
+        return 1
+    fi
 
     total=$(wc -l < "$FILE_LIST")
     if [ "${#SAME_FS_ROOTS[@]}" -gt 0 ]; then
         echo "Inklusive Btrfs-Subvolumes desselben Dateisystems: ${SAME_FS_ROOTS[*]}"
     fi
+    if [ "${#MEDIA_ROOTS[@]}" -gt 0 ]; then
+        echo "Inklusive Wechselmedien unter: ${MEDIA_ROOTS[*]}"
+    fi
     echo "Zu scannen: $total Dateien"
     if [ $(( SKIPPED_FILES + SKIPPED_DIRS )) -gt 0 ]; then
         echo "${YELLOW}Nicht lesbar, übersprungen:${RESET} $SKIPPED_FILES Dateien, $SKIPPED_DIRS Verzeichnisse"
     fi
+    if [ "$SKIPPED_NAMES" -gt 0 ]; then
+        echo "${YELLOW}Zeilenumbruch im Namen, übersprungen:${RESET} $SKIPPED_NAMES Dateien"
+    fi
+    if [ "${#LIST_ERRORS[@]}" -gt 0 ]; then
+        echo "${YELLOW}Warnung:${RESET} Die Dateiliste ist unvollständig (${#LIST_ERRORS[@]} Fehler):"
+        printf '  %s\n' "${LIST_ERRORS[@]:0:3}"
+    fi
     if [ "$total" -eq 0 ]; then
+        if [ "${#LIST_ERRORS[@]}" -gt 0 ]; then
+            echo "${RED}Das Erfassen der Dateien ist fehlgeschlagen — es wurde nichts gescannt.${RESET}"
+            return 1
+        fi
         echo "Nichts zu scannen."
         return 0
     fi
 
+    # --- In Pakete zerlegen (nur clamdscan) ------------------------------------
+    # Bevor irgendetwas startet: Ein Scan mit einem unvollständigen Satz
+    # Pakete würde Dateien auslassen.
+    local -a CHUNKS=()
+    if [ "$use_clamdscan" = true ]; then
+        CHUNK_DIR="$WORK_DIR/chunks"
+        # -a 4: Suffixlänge 4 statt 2 — sonst ist bei mehr als 676 Paketen
+        # (also ~1,35 Mio. Dateien) Schluss und split bricht ab.
+        if mkdir "$CHUNK_DIR" &&
+           split -a 4 -l "$CHUNK_SIZE" "$FILE_LIST" "$CHUNK_DIR/part_"; then
+            # Die Menge der Pakete steht ab hier fest. "part_????" trifft nur
+            # die Pakete selbst (4-stelliges Suffix), nicht die später
+            # angelegten .out/.rc/.pid-Dateien.
+            CHUNKS=( "$CHUNK_DIR"/part_???? )
+        fi
+        if [ ! -f "${CHUNKS[0]:-}" ]; then
+            echo "${RED}Die Dateiliste ließ sich nicht in Pakete zerlegen — es wurde nichts gescannt.${RESET}"
+            return 1
+        fi
+    fi
+
     # --- Logdatei ------------------------------------------------------------
-    RESULTS_FILE="$HOME_DIR/clamav_scan_$(date +%Y%m%d_%H%M%S).log"
+    if ! new_file RESULTS_FILE "clamav_scan_$(date +%Y%m%d_%H%M%S)" .log; then
+        echo "${RED}In $HOME_DIR lässt sich kein Protokoll anlegen. Abbruch.${RESET}"
+        return 1
+    fi
     {
         echo "ClamAV-Scan gestartet: $(date)"
         echo "Skriptversion: $VERSION"
         echo "Pfad:     $SCAN_PATH"
         echo "Umfang:   $([ "$CROSS_DEVICE" = true ] && echo "inkl. eingehängter Dateisysteme" || echo "nur eigenes Dateisystem (-xdev)")"
         [ "${#SAME_FS_ROOTS[@]}" -gt 0 ] && echo "Subvols:  ${SAME_FS_ROOTS[*]}"
+        [ "${#MEDIA_ROOTS[@]}" -gt 0 ] && echo "Medien:   ${MEDIA_ROOTS[*]}"
         echo "Scanner:  $([ "$use_clamdscan" = true ] && echo clamdscan || echo clamscan)"
         echo "Flags:    ${flags[*]}"
         [ "$use_clamdscan" = true ] && echo "Threads:  $THREADS"
         echo "Dateien:  $total"
         echo "Übersprungen: $SKIPPED_FILES Dateien, $SKIPPED_DIRS Verzeichnisse (nicht lesbar)"
+        [ "$SKIPPED_NAMES" -gt 0 ] && echo "Übersprungen: $SKIPPED_NAMES Dateien (Zeilenumbruch im Namen)"
+        [ "${#LIST_ERRORS[@]}" -gt 0 ] && printf 'Fehler beim Erfassen: %s\n' "${LIST_ERRORS[@]}"
         echo "-------------------------------------------"
-    } > "$RESULTS_FILE"
+    } 2>/dev/null >> "$RESULTS_FILE" || {
+        echo "${RED}Das Protokoll ist nicht beschreibbar (Datenträger voll?): $RESULTS_FILE — es wurde nichts gescannt.${RESET}"
+        rm -f -- "$RESULTS_FILE"
+        return 1
+    }
 
-    local scanned=0 infected=0 errors=0 last_file="" scanner
-    local -A IN_SUMMARY=()
+    local scanned=0 infected=0 errors=0 problems=0 last_file="" scanner
+    local LINE_KIND="" LINE_PATH="" log_ok=true
+    local -A IN_SUMMARY=() LAST_PATH=()
     scanner=clamscan
     [ "$use_clamdscan" = true ] && scanner=clamdscan
 
@@ -857,20 +1153,11 @@ perform_scan() {
     echo "Scan läuft — Abbruch mit Strg+C."
     printf '%s' "$HIDE"
 
-    local rc=0 f v
+    local rc=0 chunk v lost_chunks=0
     SCAN_START=$SECONDS
 
     if [ "$use_clamdscan" = true ]; then
         # --- Paralleler clamdscan-Pfad ----------------------------------------
-        CHUNK_DIR=$(mktemp -d)
-        # -a 4: Suffixlänge 4 statt 2 — sonst ist bei mehr als 676 Paketen
-        # (also ~1,35 Mio. Dateien) Schluss und split bricht ab.
-        split -a 4 -l "$CHUNK_SIZE" "$FILE_LIST" "$CHUNK_DIR/part_"
-        # Die Menge der Pakete steht ab hier fest. "part_????" trifft nur die
-        # Pakete selbst (4-stelliges Suffix), nicht die später angelegten
-        # .out/.rc/.pid-Dateien.
-        local -a CHUNKS=( "$CHUNK_DIR"/part_???? )
-
         # Jeder Worker scannt genau ein Paket über eine eigene Verbindung und
         # schreibt in seine eigene Ausgabedatei statt auf ein gemeinsames
         # stdout — sonst könnten sich die Zeilen mehrerer gleichzeitig
@@ -881,7 +1168,7 @@ perform_scan() {
             local chunk c active=0
             for chunk in "${CHUNKS[@]}"; do
                 (
-                    local wrc tpid done_n=0 total_n suspect saved ln reason=""
+                    local wrc tpid done_n=0 total_n suspect saved="" ln reason=""
                     printf -v c '%q ' "$scanner" "${flags[@]}" "--file-list=$chunk"
 
                     # Im Hintergrund starten und die PID hinterlegen, damit der
@@ -914,27 +1201,30 @@ perform_scan() {
                         reason="absolute Obergrenze erreicht"
                     fi
                     if [ -n "$reason" ]; then
-                        # Zahl der bereits geschriebenen Ergebniszeilen =
-                        # Dateien, die fertig wurden. Die nächste Zeile der
-                        # Paketliste ist die, an der es stehenblieb.
+                        # Zählen, welche Dateien fertig wurden. Die nächste
+                        # Zeile der Paketliste ist die, an der es stehenblieb.
                         while IFS= read -r ln; do
-                            ln=${ln%$'\r'}
-                            case "$ln" in
-                                LibClamAV*|WARNING*|Loading*|"Session terminated"*|"") : ;;
-                                *) done_n=$(( done_n + 1 )) ;;
+                            classify_line "${ln%$'\r'}" "$chunk"
+                            case "$LINE_KIND" in
+                                ok|found|error) done_n=$(( done_n + 1 )) ;;
                             esac
                         done < "$chunk.out"
                         total_n=$(wc -l < "$chunk")
                         suspect=$(sed -n "$((done_n + 1))p" "$chunk")
-                        saved="$HOME_DIR/clamav_abbruch_$(basename "$chunk")_$(date +%H%M%S).list"
-                        if cp "$chunk" "$saved" 2>/dev/null; then
+                        # Nur eine Liste versprechen, die es wirklich gibt.
+                        if new_file saved "clamav_abbruch_$(basename "$chunk")_$(date +%H%M%S)" .list &&
+                           cp "$chunk" "$saved" 2>/dev/null; then
                             [ "$EUID" -eq 0 ] && chown "$APP_USER:" "$saved" 2>/dev/null
+                            saved="gesichert unter: $saved"
+                        else
+                            [ -n "$saved" ] && rm -f -- "$saved"
+                            saved="konnte NICHT gesichert werden — bitte erneut scannen: $SCAN_PATH"
                         fi
                         {
                             printf '\nPAKET-ABBRUCH (%s): %d/%d Dateien geschafft\n' \
                                 "$reason" "$done_n" "$total_n"
                             printf 'Stehengeblieben bei: %s\n' "${suspect:-unbekannt}"
-                            printf 'Komplette Paketliste gesichert unter: %s\n' "$saved"
+                            printf 'Komplette Paketliste %s\n' "$saved"
                         } >> "$chunk.out"
                         wrc=2
                     fi
@@ -1032,15 +1322,25 @@ perform_scan() {
         run_scanner_parallel &
         RUN_PID=$!
         monitor_parallel "$RUN_PID"
-        wait "$RUN_PID" 2>/dev/null
+        if ! wait "$RUN_PID" 2>/dev/null; then
+            # Der Verteiler selbst ist gestorben: übrig gebliebene Worker beenden
+            rc=2
+            kill_workers
+        fi
         RUN_PID=""
 
-        for f in "$CHUNK_DIR"/part_*.rc; do
-            [ -f "$f" ] || continue
-            v=$(cat "$f" 2>/dev/null)
-            [[ "$v" =~ ^[0-9]+$ ]] || continue
-            [ "$v" -gt "$rc" ] && rc=$v
+        # Jedes Paket muss mit einem eigenen Status geendet haben. Fehlt einer,
+        # weiß niemand, wie weit dieser Scanner gekommen ist.
+        for chunk in "${CHUNKS[@]}"; do
+            v=""
+            [ -f "$chunk.rc" ] && v=$(cat "$chunk.rc" 2>/dev/null)
+            if [[ "$v" =~ ^[0-9]+$ ]]; then
+                [ "$v" -gt "$rc" ] && rc=$v
+            else
+                lost_chunks=$(( lost_chunks + 1 ))
+            fi
         done
+        [ "$lost_chunks" -gt 0 ] && [ "$rc" -lt 2 ] && rc=2
     else
         # --- Serieller clamscan-Pfad ------------------------------------------
         # clamscan lädt die Signaturdatenbank bei jedem Start neu — ein
@@ -1060,7 +1360,7 @@ perform_scan() {
         }
 
         local line rc_read partial="" quiet_since=$SECONDS stalls=0
-        RC_FILE=$(mktemp)
+        RC_FILE="$WORK_DIR/rc"
 
         # read -t 1: liefert Exit-Code > 128 bei Zeitüberschreitung, 1 bei
         # EOF. Der kurze Timeout lässt die Laufzeit weiterzählen, während
@@ -1093,7 +1393,7 @@ perform_scan() {
             if (( scanned % 20 == 0 || SECONDS != LAST_DRAW )); then
                 draw_progress_bar "$scanned" "$total" "$infected"
             fi
-        done < <( { run_scanner; echo $? > "$RC_FILE"; } 2>&1 )
+        done < <( { run_scanner; { echo "$?" > "$RC_FILE"; } 2>/dev/null; } 2>&1 )
 
         rc=$(cat "$RC_FILE" 2>/dev/null)
         [[ "$rc" =~ ^[0-9]+$ ]] || rc=2
@@ -1104,18 +1404,41 @@ perform_scan() {
     echo; echo
 
     # --- Zusammenfassung -----------------------------------------------------
-    local duration result
+    local duration result color gap
+    local -a gaps=()
     fmt_duration duration $(( SECONDS - SCAN_START ))
-    # Funde haben Vorrang vor dem Exit-Code: Eine einzige nicht lesbare Datei
-    # in irgendeinem Paket hebt den Gesamt-Exit-Code auf 2 und würde die
-    # Funde sonst hinter "mit Fehlern beendet" verstecken.
-    if [ "$infected" -gt 0 ] || [ "$rc" -eq 1 ]; then
-        result="${RED}Schadsoftware gefunden${RESET}"
-        [ "$rc" -ge 2 ] && result+=" ${YELLOW}(zusätzlich Fehler, Exit-Code $rc)${RESET}"
-    elif [ "$rc" -eq 0 ]; then
-        result="${GREEN}sauber${RESET}"
+
+    # "sauber" ist Scans vorbehalten, bei denen jede gefundene Datei geprüft
+    # wurde. Alles, was dagegen spricht, wird als Grund aufgeführt.
+    [ "${#LIST_ERRORS[@]}" -gt 0 ] &&
+        gaps+=( "Dateiliste unvollständig, Fehler beim Erfassen: ${#LIST_ERRORS[@]}" )
+    [ $(( SKIPPED_FILES + SKIPPED_DIRS )) -gt 0 ] &&
+        gaps+=( "nicht lesbar, übersprungen: $SKIPPED_FILES Dateien, $SKIPPED_DIRS Verzeichnisse" )
+    [ "$SKIPPED_NAMES" -gt 0 ] &&
+        gaps+=( "Zeilenumbruch im Namen, übersprungen: $SKIPPED_NAMES Dateien" )
+    [ "$lost_chunks" -gt 0 ] &&
+        gaps+=( "Pakete, die ohne Status endeten: $lost_chunks von ${#CHUNKS[@]}" )
+    [ "$scanned" -lt "$total" ] &&
+        gaps+=( "Dateien ohne Ergebnis: $(( total - scanned ))" )
+    [ "$errors" -gt 0 ] &&
+        gaps+=( "Dateien, die der Scanner nicht lesen konnte: $errors" )
+    [ "$problems" -gt 0 ] &&
+        gaps+=( "Fehlermeldungen des Scanners: $problems (siehe Protokoll)" )
+    if [ "$rc" -ge 2 ] || { [ "$rc" -eq 1 ] && [ "$infected" -eq 0 ]; }; then
+        gaps+=( "Exit-Code des Scanners: $rc" )
+    fi
+
+    # Funde haben Vorrang: Eine einzige nicht lesbare Datei darf sie nicht
+    # verdecken.
+    if [ "$infected" -gt 0 ]; then
+        result="Schadsoftware gefunden"; color=$RED
+        [ "${#gaps[@]}" -gt 0 ] && result+=" (Scan unvollständig)"
+    elif [ "${#gaps[@]}" -eq 0 ]; then
+        result="sauber"; color=$GREEN
+    elif [ "$scanned" -le "$errors" ]; then
+        result="fehlgeschlagen — keine Datei wurde geprüft"; color=$RED
     else
-        result="${YELLOW}mit Fehlern beendet (Exit-Code $rc)${RESET}"
+        result="unvollständig — keine Funde in den geprüften Dateien"; color=$YELLOW
     fi
 
     echo "-------------------------------------------"
@@ -1123,7 +1446,8 @@ perform_scan() {
     echo "Funde:             $infected"
     echo "Lesefehler:        $errors"
     echo "Dauer:             $duration"
-    echo "Ergebnis: $result"
+    echo "Ergebnis: $color$result$RESET"
+    for gap in "${gaps[@]}"; do echo "  - $gap"; done
     echo "Protokoll: $RESULTS_FILE"
     [ -n "$QUARANTINE_DIR" ] && echo "Quarantäne: $QUARANTINE_DIR"
 
@@ -1134,17 +1458,17 @@ perform_scan() {
         echo "Fehler:   $errors"
         echo "Dauer:    $duration"
         echo "Exit-Code: $rc"
+        echo "Ergebnis: $result"
+        for gap in "${gaps[@]}"; do echo "  - $gap"; done
         echo "Beendet: $(date)"
-    } >> "$RESULTS_FILE"
+    } >> "$RESULTS_FILE" 2>/dev/null || log_ok=false
+    [ "$log_ok" = true ] ||
+        echo "${YELLOW}Warnung:${RESET} Das Protokoll konnte nicht vollständig geschrieben werden."
 
-    # Ohne root lässt find Nicht-Lesbares schon beim Erfassen weg — die
-    # Lesefehler allein würden also untertreiben, wie unvollständig der
-    # Scan ist.
     if [ "$EUID" -ne 0 ] && [ $(( errors + SKIPPED_FILES + SKIPPED_DIRS )) -gt 0 ]; then
         echo
-        echo "${YELLOW}Hinweis:${RESET} Nicht alles war lesbar ($errors Lesefehler;"
-        echo "übersprungen: $SKIPPED_FILES Dateien, $SKIPPED_DIRS Verzeichnisse)."
-        echo "Für einen vollständigen Systemscan das Skript mit sudo (oder doas) starten."
+        echo "${YELLOW}Hinweis:${RESET} Nicht alles war lesbar. Für einen vollständigen Systemscan"
+        echo "das Skript mit sudo (oder doas) starten."
     fi
     return 0
 }
@@ -1153,6 +1477,7 @@ perform_scan() {
 # perform_scan zurückkehrt.
 run_scan() {
     local rc
+    scan_path_allowed || return 1
     perform_scan
     rc=$?
     finish_scan

@@ -33,3 +33,7 @@ jobs:
           echo "de: $de"
           echo "en: $en"
           [ "$de" = "$en" ]
+
+      # Runs both scripts against stand-ins for ClamAV, sudo and systemd
+      - name: Regression tests
+        run: python3 tests/run_tests.py
