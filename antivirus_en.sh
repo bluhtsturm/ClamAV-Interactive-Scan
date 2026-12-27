@@ -14,7 +14,7 @@
 # neither of these is a script failure.
 set -uo pipefail
 
-VERSION="1.3.1"
+VERSION="1.3.2"
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -64,6 +64,14 @@ REMOVABLE_PATHS=( /run/media )
 CLAMD_UNITS=( clamav-daemon clamd@scan clamd )
 FRESHCLAM_UNITS=( clamav-freshclam freshclam )
 
+# The configuration of clamd has a different place on each distribution, too.
+# The first readable file counts.
+CLAMD_CONFS=( /etc/clamav/clamd.conf /etc/clamd.d/scan.conf /etc/clamd.conf )
+
+# Largest file in MB that clamscan is supposed to check. More than 2000 is of no
+# use: ClamAV gives up shortly before 2 GiB, and does so without an error.
+MAX_FILE_MB=2000
+
 # ---------------------------------------------------------------------------
 # Prerequisites
 # ---------------------------------------------------------------------------
@@ -97,8 +105,10 @@ fi
 FRESHCLAM_UNIT=""        # the freshclam service we stopped (to restart it)
 QUARANTINE_DIR=""        # set only while the current scan uses the quarantine
 RESULTS_FILE=""
-WORK_DIR=""              # temp directory of the current scan, holds the next three
+WORK_DIR=""              # temp directory of the current scan, holds the next five
 FILE_LIST=""
+BIG_LIST=""              # files above SIZE_LIMIT that clamscan can still check
+HUGE_LIST=""             # files above MAX_FILE_MB that cannot be checked at all
 CHUNK_DIR=""
 RC_FILE=""
 RUN_PID=""
@@ -109,6 +119,12 @@ SKIPPED_FILES=0          # not readable, therefore not in the file list
 SKIPPED_DIRS=0
 SKIPPED_NAMES=0          # line break in the name: impossible in a file list
 LIST_ERRORS=()           # anything else that went wrong while collecting
+CLAMD_CONF=""            # the configuration file that read_clamd_conf has found
+SIZE_LIMIT=0             # largest file in bytes that the chosen scanner checks
+LIMIT_KNOWN=no           # no: SIZE_LIMIT is merely a cautious assumption
+ALERT_EXCEEDS=no         # AlertExceedsMax: clamd reports oversized files as found
+GONE_PATHS=()            # deleted or moved while the scan was running
+LOST_FILES=0             # of these: because their filesystem was unmounted
 TERM_COLS=80
 COLS_CHECKED=-1
 LAST_DRAW=-1
@@ -217,7 +233,7 @@ kill_workers() {
 # several scans piles up temp files and leaves root-owned logs behind.
 finish_scan() {
     [ -n "$WORK_DIR" ] && rm -rf -- "$WORK_DIR"
-    WORK_DIR=""; FILE_LIST=""; CHUNK_DIR=""; RC_FILE=""
+    WORK_DIR=""; FILE_LIST=""; BIG_LIST=""; HUGE_LIST=""; CHUNK_DIR=""; RC_FILE=""
 
     # hand the log file over to the real user, not to root
     if [ "$EUID" -eq 0 ] && [ -n "$RESULTS_FILE" ] && [ -f "$RESULTS_FILE" ]; then
@@ -288,6 +304,15 @@ fmt_duration() {
         printf -v "$1" '%d:%02d:%02d' $(( s / 3600 )) $(( (s % 3600) / 60 )) $(( s % 60 ))
     else
         printf -v "$1" '%02d:%02d' $(( s / 60 )) $(( s % 60 ))
+    fi
+}
+
+# fmt_size VAR bytes  -> VAR = "25 MB"
+fmt_size() {
+    if [ "$2" -ge 1048576 ]; then
+        printf -v "$1" '%d MB' $(( $2 / 1048576 ))
+    else
+        printf -v "$1" '%d KB' $(( $2 / 1024 ))
     fi
 }
 
@@ -422,6 +447,77 @@ start_clamd_if_needed() {
     done
     echo "${YELLOW}clamd is not responding.${RESET}"
     return 1
+}
+
+# ---------------------------------------------------------------------------
+# Limits of clamd
+# ---------------------------------------------------------------------------
+
+# clamd does not check a file that is larger than MaxFileSize or MaxScanSize —
+# and reports it as "OK" all the same. clamdscan cannot change these limits, so
+# the script has to know them. Sets CLAMD_CONF, SIZE_LIMIT, LIMIT_KNOWN,
+# ALERT_EXCEEDS and max_threads (of perform_scan). If nothing can be found out,
+# the smallest default that ClamAV has ever had applies: checking too many files
+# again only costs time, taking an unchecked one for checked would be wrong.
+read_clamd_conf() {
+    local conf values="" pid age now changed small=$(( 25 * 1048576 ))
+    CLAMD_CONF=""; SIZE_LIMIT=$small; LIMIT_KNOWN=no; ALERT_EXCEEDS=no; max_threads=0
+
+    for conf in "${CLAMD_CONFS[@]}"; do
+        [ -r "$conf" ] && [ -f "$conf" ] && { CLAMD_CONF=$conf; break; }
+    done
+    [ -n "$CLAMD_CONF" ] || return 0
+
+    # clamconf adds what is not in the file: the defaults of the installed
+    # version. It only accepts a directory with a "clamd.conf" in it, but Fedora
+    # uses another name — hence the copy.
+    if check_command clamconf && mkdir -p "$WORK_DIR/conf" &&
+       cp -- "$CLAMD_CONF" "$WORK_DIR/conf/clamd.conf" 2>/dev/null; then
+        values=$(clamconf -c "$WORK_DIR/conf" 2>/dev/null)
+    fi
+    values+=$'\n'$(cat -- "$CLAMD_CONF")
+
+    # clamconf writes 'MaxFileSize = "26214400"', the file says
+    # "MaxFileSize 25M". 0 or "disabled" means unlimited.
+    read -r SIZE_LIMIT ALERT_EXCEEDS max_threads < <(
+        awk -v max="$(( MAX_FILE_MB * 1048576 ))" '
+            function bytes(v,   n, unit) {
+                n = v + 0
+                unit = tolower(substr(v, length(v)))
+                if (unit == "k") n *= 1024
+                if (unit == "m") n *= 1048576
+                if (unit == "g") n *= 1073741824
+                return (n <= 0 || n > max) ? max : n
+            }
+            { gsub(/[="]/, " ") }
+            /^[ \t]*#/ { next }
+            NF > 1 && !($1 in v) { v[$1] = $2 }
+            END {
+                file = bytes("MaxFileSize" in v ? v["MaxFileSize"] : "25M")
+                scan = bytes("MaxScanSize" in v ? v["MaxScanSize"] : "100M")
+                alert = tolower(v["AlertExceedsMax"])
+                printf "%d %s %d\n", (file < scan ? file : scan),
+                    (alert ~ /^(yes|true|1)$/ ? "yes" : "no"), v["MaxThreads"]
+            }' <<< "$values"
+    )
+    if [[ "$SIZE_LIMIT" =~ ^[0-9]+$ ]]; then LIMIT_KNOWN=yes; else SIZE_LIMIT=$small; fi
+    [[ "$max_threads" =~ ^[0-9]+$ ]] || max_threads=0
+
+    # clamd reads its configuration only when it starts. If the file was changed
+    # after that, it still uses the old values, and nobody here knows those.
+    pid=$(pgrep -o -x clamd 2>/dev/null) || return 0
+    age=$(ps -o etimes= -p "$pid" 2>/dev/null) || return 0
+    changed=$(stat -L -c %Y -- "$CLAMD_CONF" 2>/dev/null) || return 0
+    age=${age//[[:space:]]/}
+    [[ "$age" =~ ^[0-9]+$ ]] || return 0
+    printf -v now '%(%s)T' -1
+    if [ $(( now - age )) -lt "$changed" ]; then
+        echo "${YELLOW}Note:${RESET} $CLAMD_CONF was changed while clamd was running. The new values"
+        echo "only apply after a restart of the service."
+        LIMIT_KNOWN=no
+        [ "$SIZE_LIMIT" -gt "$small" ] && SIZE_LIMIT=$small
+    fi
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -612,15 +708,22 @@ draw_progress_bar() {
 #     walks into /proc/kcore and hangs there.
 #   * The list also provides the total count for the percentage display, so
 #     no second directory traversal is needed.
-# Sets ACTIVE_EXCLUDES: pseudo filesystems, EXCLUDE_PATHS, SNAPSHOT_PATHS and
-# our own quarantine (its contents would be reported again on every scan). If
+# Sets ACTIVE_EXCLUDES: pseudo filesystems, EXCLUDE_PATHS, SNAPSHOT_PATHS,
+# active swap files (swapped-out memory, usually several GB) and our own
+# quarantine (its contents would be reported again on every scan). If
 # the scan starts inside one of them, the explicit choice wins — for pseudo
 # filesystems scan_path_allowed has only let removable media through.
 collect_excludes() {
-    local p
+    local p type
+    local -a swap=()
+    while read -r p type _; do
+        # blanks in the path are written as \040 there
+        [ "$type" = file ] && printf -v p '%b' "$p" && swap+=( "$p" )
+    done 2>/dev/null < /proc/swaps
+
     ACTIVE_EXCLUDES=()
     for p in "$WORK_DIR" "${PSEUDO_PATHS[@]}" "${EXCLUDE_PATHS[@]}" \
-             "${SNAPSHOT_PATHS[@]}" "$QUARANTINE_PATH"; do
+             "${SNAPSHOT_PATHS[@]}" "${swap[@]}" "$QUARANTINE_PATH"; do
         [ -n "$p" ] || continue
         # SCAN_PATH is physical, so find only ever reports physical paths. An
         # exclusion that runs through a symlink would never match.
@@ -721,7 +824,8 @@ build_file_list() {
     unset 'prune[${#prune[@]}-1]'
 
     # One pass, several outcomes:
-    #   * readable files             -> written to the file list (-fprint)
+    #   * readable files             -> written to the file list (-fprint);
+    #     those too large for the scanner to one of the other two lists
     #   * unreadable files and dirs  -> one "f"/"d" line each on stdout
     #   * names with a line break    -> one "n" line; in a file list they would
     #     turn into two wrong paths
@@ -733,7 +837,10 @@ build_file_list() {
                 \( "${prune[@]}" \) -prune -o \
                 -type d \( ! -readable -o ! -executable \) -printf 'd\n' -prune -o \
                 -type f -path $'*\n*' -printf 'n\n' -o \
-                -type f \( -readable -fprint "$FILE_LIST" -o -printf 'f\n' \) \
+                -type f \( ! -readable -printf 'f\n' -o \
+                    -size "+$(( MAX_FILE_MB * 1048576 ))c" -fprint "$HUGE_LIST" -o \
+                    -size "+${SIZE_LIMIT}c" -fprint "$BIG_LIST" -o \
+                    -fprint "$FILE_LIST" \) \
                 2> "$WORK_DIR/find.err"
             printf 'rc=%d\n' "$?"
         } | awk '/^rc=/ { rc = substr($0, 4); next }
@@ -783,11 +890,12 @@ build_file_list() {
 #   ok       a file is done, nothing found
 #   found    a file is done, detection
 #   error    a file is done, but could not be checked
+#   limit    a file is done, but a limit kept it from being checked completely
 #   detail   belongs to a file that has already been counted, or unknown
 #   problem  error message about the scan as such, not about one file
 #   notice   our own message about an aborted chunk
 #   ignore   start-up, status and summary lines
-# Per file exactly one line is "ok", "found" or "error" — this is what keeps
+# Per file exactly one line is "ok", "found", "error" or "limit" — this keeps
 # "scanned X of Y" correct. IN_SUMMARY and LAST_PATH belong to perform_scan
 # (bash scoping: a function sees the "local" variables of every function it
 # was called from).
@@ -811,7 +919,14 @@ classify_line() {
         /*": OK"|/*": Empty file"|/*": Excluded"|/*": Symbolic link"|/*": Not supported file type")
             LINE_KIND=ok;    LINE_PATH=${line%: *} ;;
         /*": "*" FOUND")
-            LINE_KIND=found; LINE_PATH=${line%: *} ;;
+            LINE_KIND=found; LINE_PATH=${line%: *}
+            # Not a virus but the notice that a limit was reached. Only the text
+            # after the LAST ": " is the name of the signature — anything
+            # before that may be a file name.
+            case "${line##*: }" in
+                Heuristics.Limits.Exceeded*) LINE_KIND=limit ;;
+            esac
+            ;;
         # What --move and --remove did with a detection just reported
         /*": moved to '"*|/*": Removed.")
             LINE_KIND=detail ;;
@@ -840,16 +955,87 @@ classify_line() {
     fi
 }
 
+# file_is_gone PATH  -> 0 if the file no longer exists. A directory that we may
+# not look into does not prove that.
+file_is_gone() {
+    local err
+    [ -e "$1" ] && return 1
+    err=$(LC_ALL=C stat -- "$1" 2>&1 >/dev/null) && return 1
+    case "$err" in
+        *": No such file or directory"|*": Not a directory") return 0 ;;
+    esac
+    return 1
+}
+
+# Mount points with their device number, one line per mount
+list_mounts() {
+    awk '{ print $3, $5 }' /proc/self/mountinfo 2>/dev/null | LC_ALL=C sort -u
+}
+
+# If a USB drive is unplugged in the middle of a scan, all files on it "vanish" at
+# once. They have not been deleted, they are merely unchecked. Sets LOST_FILES to
+# the number of vanished files whose mount point was there when the files were
+# collected ($WORK_DIR/mounts) and is missing now.
+count_lost_files() {
+    local target
+    LOST_FILES=0
+    [ "${#GONE_PATHS[@]}" -gt 0 ] || return 0
+    while read -r _ target; do
+        printf '%b\n' "$target"
+    done < <(LC_ALL=C comm -23 "$WORK_DIR/mounts" <(list_mounts)) > "$WORK_DIR/unmounted"
+    [ -s "$WORK_DIR/unmounted" ] || return 0
+    LOST_FILES=$(printf '%s\n' "${GONE_PATHS[@]}" | LC_ALL=C awk '
+        FNR == NR { unmounted[$0]; next }
+        {
+            for (p = $0; p != ""; sub(/\/[^\/]*$/, "", p))
+                if (p in unmounted) { n++; break }
+        }
+        END { print n + 0 }' "$WORK_DIR/unmounted" -)
+}
+
+# note_rc SOURCE CODE  -> takes the exit code of one scanner run into account
+# rc is the highest of all. bad_rc leaves out a 2 ("there were errors") if files
+# vanished during that run: then this is the reason, and not a gap.
+note_rc() {
+    [ "$2" -gt "$rc" ] && rc=$2
+    [ "$2" -eq 2 ] && [ -n "${GONE_IN[$1]:-}" ] && return 0
+    [ "$2" -gt "$bad_rc" ] && bad_rc=$2
+    return 0
+}
+
 # Counts, shows and logs one output line (parameters as in classify_line).
-# Updates scanned/infected/errors/problems/last_file/log_ok of perform_scan.
+# Updates scanned/infected/errors/limited/problems/last_file/log_ok/GONE_IN of
+# perform_scan and GONE_PATHS.
 handle_output_line() {
     local line=$1 color="" show=false
     classify_line "$line" "$2"
+
+    # On a live system files are deleted all the time. What is no longer there
+    # does not have to be checked either.
+    # Only with these messages it is certain where the path ends. With an
+    # unknown one LINE_PATH might be a path that never existed.
+    case "$LINE_KIND:$line" in
+        "error:ERROR: Can't access file /"*|error:*": Can't access file"|\
+        error:*": No such file or directory"|error:*": Failed to open file")
+            if file_is_gone "$LINE_PATH"; then
+                LINE_KIND=gone
+                line="Vanished during the scan: $LINE_PATH"
+            fi
+            ;;
+    esac
 
     case "$LINE_KIND" in
         ignore) return ;;
         found)  infected=$(( infected + 1 )); color=$RED; show=true ;;
         error)  errors=$(( errors + 1 )) ;;
+        gone)   GONE_PATHS+=( "$LINE_PATH" ); GONE_IN[$2]=$LINE_PATH ;;
+        limit)
+            limited=$(( limited + 1 ))
+            line=${line##*Heuristics.Limits.Exceeded}; line=${line% FOUND}
+            line="Not checked completely (${line#.}): $LINE_PATH"
+            ;;
+        detail) # the second line about a vanished file
+            [ -n "$LINE_PATH" ] && [ "$LINE_PATH" = "${GONE_IN[$2]:-}" ] && return ;;
         notice) color=$YELLOW; show=true ;;
         problem)
             problems=$(( problems + 1 )); color=$YELLOW
@@ -863,7 +1049,7 @@ handle_output_line() {
             ;;
     esac
     case "$LINE_KIND" in
-        ok|found|error) scanned=$(( scanned + 1 )); last_file=$LINE_PATH ;;
+        ok|found|error|limit|gone) scanned=$(( scanned + 1 )); last_file=$LINE_PATH ;;
     esac
     [ "$LINE_KIND" = ok ] && return
 
@@ -909,9 +1095,10 @@ prepare_quarantine() {
 
 perform_scan() {
     local flags=() use_clamdscan=false total=0 ans action confirm
+    local big=0 huge=0 big_scan=false acting=false max_threads=0 limit max_size
 
     # reset the state of a previous scan in this session
-    QUARANTINE_DIR=""; RESULTS_FILE=""; FIRST_RESULT_AT=-1
+    QUARANTINE_DIR=""; RESULTS_FILE=""; GONE_PATHS=(); LOST_FILES=0
 
     update_signatures
 
@@ -948,6 +1135,7 @@ perform_scan() {
             echo "Detections will only be logged."
             ;;
     esac
+    [ "${#flags[@]}" -gt 0 ] && acting=true
 
     # --- Daemon or standalone process ---------------------------------------
     if check_command clamdscan; then
@@ -965,6 +1153,16 @@ perform_scan() {
         return 1
     fi
 
+    if ! WORK_DIR=$(mktemp -d) || ! : > "$WORK_DIR/files"; then
+        echo "${RED}Cannot write to the temp directory. Aborting.${RESET}"
+        return 1
+    fi
+    FILE_LIST="$WORK_DIR/files"
+    BIG_LIST="$WORK_DIR/big"
+    HUGE_LIST="$WORK_DIR/huge"
+    SIZE_LIMIT=$(( MAX_FILE_MB * 1048576 ))
+    fmt_size max_size "$SIZE_LIMIT"
+
     # --- Scanner-specific options -------------------------------------------
     if [ "$use_clamdscan" = false ]; then
         echo
@@ -972,7 +1170,11 @@ perform_scan() {
             flags+=( --scan-archive=no )
 
         # The default is 100 MB — larger files would be skipped silently
-        flags+=( --max-filesize=1000M --max-scansize=1000M )
+        flags+=( "--max-filesize=${MAX_FILE_MB}M" "--max-scansize=${MAX_FILE_MB}M" )
+        # Otherwise clamscan reports archives with too much in them and files that
+        # take too long as OK. With this option they count as detections — and
+        # would therefore be moved or deleted as well.
+        [ "$acting" = false ] && flags+=( --alert-exceeds-max=yes )
         flags+=( --stdout )
     else
         # clamdscan knows neither --exclude-dir nor --max-filesize; those
@@ -983,6 +1185,13 @@ perform_scan() {
         # processes instead (see THREADS below) — each holding only one
         # descriptor at a time, which is exactly the model clamd's MaxThreads
         # is designed for.
+        read_clamd_conf
+        if [ "$acting" = true ] && [ "$ALERT_EXCEEDS" = yes ]; then
+            echo "${YELLOW}Note:${RESET} according to $CLAMD_CONF clamd also reports files as detections"
+            echo "that are merely too large (AlertExceedsMax). To keep them from being moved or"
+            echo "deleted, detections are only reported."
+            flags=(); acting=false; QUARANTINE_DIR=""
+        fi
         flags+=( --fdpass --stdout )
 
         # --- Parallelism: detect thread count automatically -------------------
@@ -998,20 +1207,35 @@ perform_scan() {
         echo "Using $THREADS parallel connections."
 
         # Best-effort hint in case clamd itself allows fewer concurrent
-        # connections (MaxThreads in clamd.conf). That file is usually
-        # readable by root only — if access fails, the hint is simply skipped.
-        local conf maxthreads
-        for conf in /etc/clamav/clamd.conf /etc/clamd.d/scan.conf; do
-            [ -r "$conf" ] || continue
-            maxthreads=$(awk '/^[[:space:]]*MaxThreads/{print $2; exit}' "$conf")
-            if [[ "${maxthreads:-}" =~ ^[0-9]+$ ]] && [ "$THREADS" -gt "$maxthreads" ]; then
-                echo "${YELLOW}Note:${RESET} according to $conf clamd allows only $maxthreads concurrent"
-                echo "connections (MaxThreads). Excess requests are queued, not rejected — so this"
-                echo "works, but it will not actually use all $THREADS connections at once."
+        # connections (MaxThreads in clamd.conf). If that file is not readable,
+        # the hint is simply skipped.
+        if [ "$max_threads" -gt 0 ] && [ "$THREADS" -gt "$max_threads" ]; then
+            echo "${YELLOW}Note:${RESET} according to $CLAMD_CONF clamd allows only $max_threads concurrent"
+            echo "connections (MaxThreads). Excess requests are queued, not rejected — so this"
+            echo "works, but it will not actually use all $THREADS connections at once."
+        fi
+
+        # --- Files above the limit of clamd -----------------------------------
+        # Ask now and not after collecting the files: by then nobody may be
+        # sitting in front of the screen any more.
+        fmt_size limit "$SIZE_LIMIT"
+        if [ "$SIZE_LIMIT" -lt $(( MAX_FILE_MB * 1048576 )) ]; then
+            echo
+            if [ "$LIMIT_KNOWN" = yes ]; then
+                echo "clamd only checks files up to $limit (MaxFileSize and MaxScanSize in $CLAMD_CONF)."
+            else
+                echo "The size limit of clamd could not be determined — assuming $limit."
             fi
-            break
-        done
+            if ! check_command clamscan; then
+                echo "Larger files are counted but not checked: this would need clamscan."
+            else
+                [ "$acting" = true ] &&
+                    echo "Detections in larger files are only reported, not moved or deleted."
+                ask_yes_no "Check larger files with clamscan at the end (may take long)?" y && big_scan=true
+            fi
+        fi
     fi
+    fmt_size limit "$SIZE_LIMIT"
 
     # --- Scope ---------------------------------------------------------------
     echo
@@ -1022,31 +1246,45 @@ perform_scan() {
     fi
 
     # --- File list -----------------------------------------------------------
-    if ! WORK_DIR=$(mktemp -d) || ! : > "$WORK_DIR/files"; then
-        echo "${RED}Cannot write to the temp directory. Aborting.${RESET}"
-        return 1
-    fi
-    FILE_LIST="$WORK_DIR/files"
     echo
     echo "Collecting files (may take a while on large volumes) ..."
+    : > "$BIG_LIST"
+    : > "$HUGE_LIST"
+    list_mounts > "$WORK_DIR/mounts"
     build_file_list
 
     # A list that stops in the middle of a path must not be used: the rest of
     # that path may be the name of a directory, and ClamAV would scan (and
     # move or delete) everything in there.
-    if [ -n "$(tail -c 1 "$FILE_LIST" 2>&1)" ]; then
+    if [ -n "$(tail -q -c 1 "$FILE_LIST" "$BIG_LIST" "$HUGE_LIST" 2>&1)" ]; then
         echo "${RED}The file list could not be written completely (temp directory full?) — nothing was scanned.${RESET}"
         return 1
     fi
 
+    # total: for the chosen scanner, todo: including the second scan, found: all
+    local todo found size_notes=()
     total=$(wc -l < "$FILE_LIST")
+    big=$(wc -l < "$BIG_LIST")
+    huge=$(wc -l < "$HUGE_LIST")
+    found=$(( total + big + huge ))
+    todo=$total
+    [ "$big" -eq 0 ] && big_scan=false
+    if [ "$big_scan" = true ]; then
+        todo=$(( total + big ))
+        size_notes+=( "Of these above $limit, checked with clamscan at the end: $big files" )
+    elif [ "$big" -gt 0 ]; then
+        size_notes+=( "Above $limit, not checked by clamd: $big files" )
+    fi
+    [ "$huge" -gt 0 ] &&
+        size_notes+=( "Above $max_size, too large for ClamAV: $huge files" )
     if [ "${#SAME_FS_ROOTS[@]}" -gt 0 ]; then
         echo "Including Btrfs subvolumes of the same filesystem: ${SAME_FS_ROOTS[*]}"
     fi
     if [ "${#MEDIA_ROOTS[@]}" -gt 0 ]; then
         echo "Including removable media below: ${MEDIA_ROOTS[*]}"
     fi
-    echo "To be scanned: $total files"
+    echo "To be scanned: $todo files"
+    [ "${#size_notes[@]}" -gt 0 ] && printf '%s\n' "${size_notes[@]}"
     if [ $(( SKIPPED_FILES + SKIPPED_DIRS )) -gt 0 ]; then
         echo "${YELLOW}Not readable, skipped:${RESET} $SKIPPED_FILES files, $SKIPPED_DIRS directories"
     fi
@@ -1057,7 +1295,7 @@ perform_scan() {
         echo "${YELLOW}Warning:${RESET} the file list is incomplete (${#LIST_ERRORS[@]} errors):"
         printf '  %s\n' "${LIST_ERRORS[@]:0:3}"
     fi
-    if [ "$total" -eq 0 ]; then
+    if [ "$found" -eq 0 ]; then
         if [ "${#LIST_ERRORS[@]}" -gt 0 ]; then
             echo "${RED}Collecting the files failed — nothing was scanned.${RESET}"
             return 1
@@ -1070,7 +1308,7 @@ perform_scan() {
     # Before anything is started: a scan with an incomplete set of chunks
     # would leave out files.
     local -a CHUNKS=()
-    if [ "$use_clamdscan" = true ]; then
+    if [ "$use_clamdscan" = true ] && [ "$total" -gt 0 ]; then
         CHUNK_DIR="$WORK_DIR/chunks"
         # -a 4: suffix length 4 instead of 2 — otherwise split gives up after
         # 676 chunks (roughly 1.35 million files).
@@ -1102,7 +1340,8 @@ perform_scan() {
         echo "Scanner:  $([ "$use_clamdscan" = true ] && echo clamdscan || echo clamscan)"
         echo "Flags:    ${flags[*]}"
         [ "$use_clamdscan" = true ] && echo "Threads:  $THREADS"
-        echo "Files:    $total"
+        echo "Files:    $todo"
+        [ "${#size_notes[@]}" -gt 0 ] && printf '%s\n' "${size_notes[@]}"
         echo "Skipped:  $SKIPPED_FILES files, $SKIPPED_DIRS directories (not readable)"
         [ "$SKIPPED_NAMES" -gt 0 ] && echo "Skipped:  $SKIPPED_NAMES files (line break in the name)"
         [ "${#LIST_ERRORS[@]}" -gt 0 ] && printf 'Error while collecting: %s\n' "${LIST_ERRORS[@]}"
@@ -1113,21 +1352,93 @@ perform_scan() {
         return 1
     }
 
-    local scanned=0 infected=0 errors=0 problems=0 last_file="" scanner
-    local LINE_KIND="" LINE_PATH="" log_ok=true
-    local -A IN_SUMMARY=() LAST_PATH=()
+    local scanned=0 infected=0 errors=0 limited=0 problems=0 last_file="" scanner
+    local LINE_KIND="" LINE_PATH="" log_ok=true started=$SECONDS
+    local -A IN_SUMMARY=() LAST_PATH=() GONE_IN=()
     scanner=clamscan
     [ "$use_clamdscan" = true ] && scanner=clamdscan
 
     echo
-    [ "$use_clamdscan" = false ] && echo "Loading signature database (takes 20–40 seconds) ..."
+    [ "$use_clamdscan" = false ] && [ "$total" -gt 0 ] &&
+        echo "Loading signature database (takes 20–40 seconds) ..."
     echo "Scan running — press Ctrl+C to abort."
     printf '%s' "$HIDE"
 
-    local rc=0 chunk v lost_chunks=0
-    SCAN_START=$SECONDS
+    local rc=0 bad_rc=0 chunk v lost_chunks=0
 
-    if [ "$use_clamdscan" = true ]; then
+    # --- Serial clamscan path -------------------------------------------------
+    # clamscan reloads the signature database on every start, so a single call
+    # with the complete list is the right thing here; unlike with clamdscan
+    # there is nothing to parallelise without paying for RAM and load time
+    # several times over.
+    run_clamscan() {
+        local c
+        printf -v c '%q ' clamscan "$@"
+        if check_command script; then
+            SHELL="$BASH" script -qfec "$c" /dev/null < /dev/null
+        else
+            stdbuf -oL clamscan "$@" < /dev/null
+        fi
+    }
+
+    # scan_serially LIST SOURCE OPTIONS...  (SOURCE as in classify_line)
+    scan_serially() {
+        local list=$1 src=$2 count before=$scanned
+        local line rc_read partial="" quiet_since=$SECONDS stalls=0
+        shift 2
+        count=$(wc -l < "$list")
+        RC_FILE="$WORK_DIR/rc"
+        rm -f -- "$RC_FILE"
+        last_file=""; SCAN_START=$SECONDS; FIRST_RESULT_AT=-1
+
+        # read -t 1: returns an exit code > 128 on timeout and 1 on EOF. The
+        # short timeout keeps the elapsed time ticking while clamscan loads
+        # its database or works through a large file, and after 2 minutes
+        # without any output it becomes visible that clamscan is stuck on a
+        # file, instead of the bar simply freezing without comment.
+        while :; do
+            IFS= read -r -t 1 line; rc_read=$?
+            if [ "$rc_read" -gt 128 ]; then
+                # On a timeout read keeps a partially received line in $line —
+                # hold on to it until the rest arrives.
+                partial+=$line
+                if (( SECONDS - quiet_since >= 120 )); then
+                    quiet_since=$SECONDS
+                    stalls=$(( stalls + 1 ))
+                    printf '\r%s%sNo output for 2 minutes (#%d) — last file: %s%s\n' \
+                        "$CLREOL" "$YELLOW" "$stalls" "${last_file:-?}" "$RESET"
+                fi
+                draw_progress_bar $(( scanned - before )) "$count" "$infected"
+                continue
+            fi
+            [ "$rc_read" -ne 0 ] && break
+
+            line=$partial$line; partial=""
+            quiet_since=$SECONDS
+            handle_output_line "${line%$'\r'}" "$src"
+
+            # redraw every 20 files, and at least once per second
+            if (( scanned % 20 == 0 || SECONDS != LAST_DRAW )); then
+                draw_progress_bar $(( scanned - before )) "$count" "$infected"
+            fi
+        done < <( { run_clamscan "$@" "--file-list=$list"; { echo "$?" > "$RC_FILE"; } 2>/dev/null; } 2>&1 )
+
+        v=$(cat "$RC_FILE" 2>/dev/null)
+        if [[ "$v" =~ ^[0-9]+$ ]]; then
+            note_rc "$src" "$v"
+        else
+            note_rc status 2        # ended without a status
+        fi
+        draw_progress_bar $(( scanned - before )) "$count" "$infected"
+        printf '\n'
+    }
+
+    if [ "$total" -eq 0 ]; then
+        :   # nothing but oversized files found
+    elif [ "$use_clamdscan" = false ]; then
+        scan_serially "$FILE_LIST" serial "${flags[@]}"
+    else
+        SCAN_START=$SECONDS; FIRST_RESULT_AT=-1
         # --- Parallel clamdscan path ------------------------------------------
         # Each worker scans exactly one chunk over its own connection and
         # writes to its own output file rather than to a shared stdout —
@@ -1175,7 +1486,7 @@ perform_scan() {
                         while IFS= read -r ln; do
                             classify_line "${ln%$'\r'}" "$chunk"
                             case "$LINE_KIND" in
-                                ok|found|error) done_n=$(( done_n + 1 )) ;;
+                                ok|found|error|limit) done_n=$(( done_n + 1 )) ;;
                             esac
                         done < "$chunk.out"
                         total_n=$(wc -l < "$chunk")
@@ -1290,7 +1601,7 @@ perform_scan() {
         monitor_parallel "$RUN_PID"
         if ! wait "$RUN_PID" 2>/dev/null; then
             # The dispatcher itself died: stop workers it may have left behind
-            rc=2
+            note_rc status 2
             kill_workers
         fi
         RUN_PID=""
@@ -1301,80 +1612,42 @@ perform_scan() {
             v=""
             [ -f "$chunk.rc" ] && v=$(cat "$chunk.rc" 2>/dev/null)
             if [[ "$v" =~ ^[0-9]+$ ]]; then
-                [ "$v" -gt "$rc" ] && rc=$v
+                note_rc "$chunk" "$v"
             else
                 lost_chunks=$(( lost_chunks + 1 ))
             fi
         done
-        [ "$lost_chunks" -gt 0 ] && [ "$rc" -lt 2 ] && rc=2
-    else
-        # --- Serial clamscan path ---------------------------------------------
-        # clamscan reloads the signature database on every start, so a single
-        # call with the complete list is the right thing here; unlike with
-        # clamdscan there is nothing to parallelise without paying for RAM and
-        # load time several times over.
-        run_scanner() {
-            local c wrc
-            printf -v c '%q ' "$scanner" "${flags[@]}" "--file-list=$FILE_LIST"
-            if check_command script; then
-                SHELL="$BASH" script -qfec "$c" /dev/null < /dev/null
-            else
-                stdbuf -oL "$scanner" "${flags[@]}" "--file-list=$FILE_LIST" < /dev/null
-            fi
-            wrc=$?
-            return "$wrc"
-        }
-
-        local line rc_read partial="" quiet_since=$SECONDS stalls=0
-        RC_FILE="$WORK_DIR/rc"
-
-        # read -t 1: returns an exit code > 128 on timeout and 1 on EOF. The
-        # short timeout keeps the elapsed time ticking while clamscan loads
-        # its database or works through a large file, and after 2 minutes
-        # without any output it becomes visible that clamscan is stuck on a
-        # file, instead of the bar simply freezing without comment.
-        while :; do
-            IFS= read -r -t 1 line; rc_read=$?
-            if [ "$rc_read" -gt 128 ]; then
-                # On a timeout read keeps a partially received line in $line —
-                # hold on to it until the rest arrives.
-                partial+=$line
-                if (( SECONDS - quiet_since >= 120 )); then
-                    quiet_since=$SECONDS
-                    stalls=$(( stalls + 1 ))
-                    printf '\r%s%sNo output for 2 minutes (#%d) — last file: %s%s\n' \
-                        "$CLREOL" "$YELLOW" "$stalls" "${last_file:-?}" "$RESET"
-                fi
-                draw_progress_bar "$scanned" "$total" "$infected"
-                continue
-            fi
-            [ "$rc_read" -ne 0 ] && break
-
-            line=$partial$line; partial=""
-            quiet_since=$SECONDS
-            handle_output_line "${line%$'\r'}" serial
-
-            # redraw every 20 files, and at least once per second
-            if (( scanned % 20 == 0 || SECONDS != LAST_DRAW )); then
-                draw_progress_bar "$scanned" "$total" "$infected"
-            fi
-        done < <( { run_scanner; { echo "$?" > "$RC_FILE"; } 2>/dev/null; } 2>&1 )
-
-        rc=$(cat "$RC_FILE" 2>/dev/null)
-        [[ "$rc" =~ ^[0-9]+$ ]] || rc=2
+        [ "$lost_chunks" -gt 0 ] && note_rc status 2
+        draw_progress_bar "$scanned" "$total" "$infected"
+        printf '\n'
     fi
 
-    draw_progress_bar "$scanned" "$total" "$infected"
-    printf '%s' "$SHOW"
-    echo; echo
+    # --- Second scan for the large files -------------------------------------
+    # Always with --alert-exceeds-max, otherwise it would again be unclear whether
+    # a file was really checked. Hence without --move and --remove. 10 minutes
+    # per file instead of 2 and 100,000 files per archive instead of 10,000:
+    # backups are large.
+    local before_big=$infected
+    if [ "$big_scan" = true ]; then
+        echo
+        echo "Second scan: $big files above $limit with clamscan (loads the signature database first) ..."
+        scan_serially "$BIG_LIST" big --stdout --alert-exceeds-max=yes \
+            "--max-filesize=${MAX_FILE_MB}M" "--max-scansize=${MAX_FILE_MB}M" \
+            --max-scantime=600000 --max-files=100000
+    fi
+    printf '%s\n' "$SHOW"
 
     # --- Summary -------------------------------------------------------------
-    local duration result color gap
+    local duration result color gap checked gone=${#GONE_PATHS[@]} rc_note=""
     local -a gaps=()
-    fmt_duration duration $(( SECONDS - SCAN_START ))
+    fmt_duration duration $(( SECONDS - started ))
+    checked=$(( scanned - errors - gone - limited ))
+    count_lost_files
+    gone=$(( gone - LOST_FILES ))
 
     # "clean" is reserved for scans in which every file found was checked.
-    # Everything that speaks against it is listed as a reason.
+    # Everything that speaks against it is listed as a reason. A file that was
+    # deleted during the scan does not: it no longer exists.
     [ "${#LIST_ERRORS[@]}" -gt 0 ] &&
         gaps+=( "file list incomplete, errors while collecting: ${#LIST_ERRORS[@]}" )
     [ $(( SKIPPED_FILES + SKIPPED_DIRS )) -gt 0 ] &&
@@ -1383,45 +1656,66 @@ perform_scan() {
         gaps+=( "line break in the name, skipped: $SKIPPED_NAMES files" )
     [ "$lost_chunks" -gt 0 ] &&
         gaps+=( "chunks that ended without a status: $lost_chunks of ${#CHUNKS[@]}" )
-    [ "$scanned" -lt "$total" ] &&
-        gaps+=( "files without a result: $(( total - scanned ))" )
+    [ "$scanned" -lt "$todo" ] &&
+        gaps+=( "files without a result: $(( todo - scanned ))" )
     [ "$errors" -gt 0 ] &&
         gaps+=( "files the scanner could not read: $errors" )
     [ "$problems" -gt 0 ] &&
         gaps+=( "error messages from the scanner: $problems (see log)" )
-    if [ "$rc" -ge 2 ] || { [ "$rc" -eq 1 ] && [ "$infected" -eq 0 ]; }; then
-        gaps+=( "scanner exit code: $rc" )
+    [ "$big" -gt 0 ] && [ "$big_scan" = false ] &&
+        gaps+=( "above the limit of clamd ($limit), not checked: $big files (see log)" )
+    [ "$huge" -gt 0 ] &&
+        gaps+=( "above $max_size, too large for ClamAV: $huge files (see log)" )
+    [ "$limited" -gt 0 ] &&
+        gaps+=( "not checked completely because of a ClamAV limit: $limited files (see log)" )
+    [ "$LOST_FILES" -gt 0 ] &&
+        gaps+=( "filesystem unmounted during the scan, not checked: $LOST_FILES files" )
+    [ "${#GONE_PATHS[@]}" -gt 0 ] && [ ! -e "$SCAN_PATH" ] &&
+        gaps+=( "'$SCAN_PATH' no longer exists" )
+    if [ "$bad_rc" -ge 2 ] || { [ "$bad_rc" -eq 1 ] && [ $(( infected + limited )) -eq 0 ]; }; then
+        gaps+=( "scanner exit code: $bad_rc" )
+    elif [ "$rc" -ge 2 ]; then
+        rc_note=" (because of the vanished files)"
     fi
 
     # Detections take priority: a single unreadable file must not hide them.
     if [ "$infected" -gt 0 ]; then
         result="malware found"; color=$RED
         [ "${#gaps[@]}" -gt 0 ] && result+=" (scan incomplete)"
+    elif [ $(( checked + limited )) -le 0 ]; then
+        result="failed — no file was checked"; color=$RED
     elif [ "${#gaps[@]}" -eq 0 ]; then
         result="clean"; color=$GREEN
-    elif [ "$scanned" -le "$errors" ]; then
-        result="failed — no file was checked"; color=$RED
     else
         result="incomplete — no detections in the files that were checked"; color=$YELLOW
     fi
 
     echo "-------------------------------------------"
-    echo "Files scanned: $scanned of $total"
+    echo "Files scanned: $checked of $found"
     echo "Detections:    $infected"
     echo "Read errors:   $errors"
+    [ "$gone" -gt 0 ] &&
+        echo "Vanished:      $gone (deleted or moved during the scan)"
     echo "Duration:      $duration"
     echo "Result: $color$result$RESET"
     for gap in "${gaps[@]}"; do echo "  - $gap"; done
     echo "Log: $RESULTS_FILE"
     [ -n "$QUARANTINE_DIR" ] && echo "Quarantine: $QUARANTINE_DIR"
+    if [ "$acting" = true ] && [ "$infected" -gt "$before_big" ]; then
+        echo "${YELLOW}Note:${RESET} detections of the second scan were not moved or deleted: $(( infected - before_big ))"
+    fi
 
     {
+        [ "$big_scan" = false ] &&
+            sed "s/^/Not checked (above $limit): /" "$BIG_LIST"
+        sed "s/^/Not checked (above $max_size): /" "$HUGE_LIST"
         echo "-------------------------------------------"
-        echo "Scanned:   $scanned of $total"
+        echo "Scanned:   $checked of $found"
         echo "Detections: $infected"
         echo "Errors:    $errors"
+        echo "Vanished:  $gone"
         echo "Duration:  $duration"
-        echo "Exit code: $rc"
+        echo "Exit code: $rc$rc_note"
         echo "Result:    $result"
         for gap in "${gaps[@]}"; do echo "  - $gap"; done
         echo "Finished: $(date)"
