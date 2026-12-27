@@ -30,7 +30,10 @@ TEXT = {
         saved="gesichert unter: ", not_saved="konnte NICHT gesichert werden",
         stopped="Stehengeblieben bei: ", back="läuft wieder", stays_off="bleibt aus",
         report_only="es wird nur gemeldet", pseudo="wird nicht gescannt", newline="Zeilenumbruch im Namen",
-        lost="ohne Status endeten",
+        lost="ohne Status endeten", vanished="Verschwunden:", unmounted="Dateisystem während des Scans ausgehängt",
+        above="nicht geprüft: ", huge="für ClamAV zu groß", limit="clamd prüft nur Dateien bis", limited="nicht vollständig geprüft",
+        assumed="angenommen werden 25 MB", stale="gelten erst nach einem Neustart", not_moved="nicht verschoben oder gelöscht:",
+        code="Exit-Code des Scanners",
     ),
     "en": dict(
         yes="y", clean="Result: clean", found="Result: malware found",
@@ -40,7 +43,10 @@ TEXT = {
         saved="saved to: ", not_saved="could NOT be saved",
         stopped="Stopped at: ", back="is running again", stays_off="stays off",
         report_only="reporting only", pseudo="is not scanned", newline="ine break in the name",
-        lost="ended without a status",
+        lost="ended without a status", vanished="Vanished:", unmounted="filesystem unmounted during the scan",
+        above="not checked: ", huge="too large for ClamAV", limit="clamd only checks files up to", limited="not checked completely",
+        assumed="assuming 25 MB", stale="only apply after a restart", not_moved="were not moved or deleted:",
+        code="scanner exit code",
     ),
 }
 
@@ -75,13 +81,15 @@ class Box:
         for name in ("bin", "home", "files", "tmp"):
             (self.d / name).mkdir()
         self.home, self.files = self.d / "home", self.d / "files"
-        self.config = {}
+        # the limits that Debian and Ubuntu ship
+        self.conf("MaxFileSize 25M\nMaxScanSize 100M\nMaxThreads 12\n")
+        self.config = {"CLAMD_CONFS": f"( '{self.d}/clamd.conf' )"}
         self.env = dict(
             PATH=f"{self.d}/bin:/usr/bin:/bin", LC_ALL="C.UTF-8", USER="demo",
             HOME=str(self.home), TMPDIR=f"{self.d}/tmp", D=str(self.d),
         )
         self.mock("getent", 'echo "demo:x:123:123::$HOME:/bin/bash"')
-        for name in "sudo doas freshclam systemctl findmnt apt dnf pacman zypper".split():
+        for name in "sudo doas freshclam systemctl findmnt apt dnf pacman zypper clamconf pgrep".split():
             self.mock(name, "exit 1")
         self.mock("clamscan", SCANNER)
         self.mock("clamdscan", SCANNER)
@@ -91,16 +99,27 @@ class Box:
         path.write_text("#!/bin/bash\n" + body + "\n")
         path.chmod(0o700)
 
+    def conf(self, text):
+        (self.d / "clamd.conf").write_text(text)
+
+    def add_sized(self, name, size, content="x"):
+        """A sparse file, takes up no space even if it is huge."""
+        self.add(name, content=content)
+        os.truncate(self.files / name, size)
+
     def add(self, *names, content="x"):
         for name in names:
             path = self.files / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
 
-    def dialog(self, path="files", action="1", update="n", parallel=False, mounts="n"):
+    def dialog(self, path="files", action="1", update="n", parallel=False, mounts="n", big="y"):
+        """big answers the question about files above clamd's limit; None: it is not asked."""
         yes = self.t["yes"]
         pick = lambda answer: yes if answer == "y" else answer
-        scanner = f"{yes}\n1\n" if parallel else "n\nn\n"
+        scanner = "n\nn\n"
+        if parallel:
+            scanner = f"{yes}\n1\n" + (f"{pick(big)}\n" if big else "")
         return f"3\n{path}\n{pick(update)}\n{action}\n{scanner}{pick(mounts)}\n"
 
     def run(self, *dialogs, **kwargs):
@@ -461,14 +480,15 @@ echo "$D/files/a: OK\"""")
     assert "Loading" not in b.logs()[0].read_text()
 
 
-def test_c10_vanished_file_counts_once(b):
+def test_c10_inaccessible_file_counts_once(b):
+    # "a" still exists, so it has not vanished
     b.add("a", "b")
     b.mock("clamscan", """echo "$D/files/a: No such file or directory"
 echo "WARNING: $D/files/a: Can't access file"
 echo "$D/files/b: OK"
 exit 2""")
     b.run()
-    b.count("scanned", (2, 2))
+    b.count("scanned", (1, 2))
     b.count("errors", (1,))
 
 
@@ -480,7 +500,7 @@ echo "$D/files/b: Failed to open file"
 echo "$D/files/c: OK"
 exit 2""")
     b.run(parallel=True)
-    b.count("scanned", (3, 3))
+    b.count("scanned", (1, 3))
     b.count("errors", (2,))
     b.has("incomplete")
 
@@ -533,6 +553,294 @@ def test_c11_removable_media(b):
     (b.d / "paths").unlink()
     b.run(mounts="y")
     b.paths("files/c", "files/run/media/demo/stick/a")
+
+
+# --- files that vanish during the scan -----------------------------------------------------------------------
+
+CLAMD = "[[ $1 == --ping ]] && exit 0\nfor a; do [[ $a == --file-list=* ]] && list=${a#*=}; done\n"
+# Deletes every file called "gone*" and reports it in the way clamdscan does
+VANISH = CLAMD + """rc=0
+while IFS= read -r p; do
+    case ${p##*/} in
+        gone*) rm -f "$p"; echo "ERROR: Can't access file $p"; rc=2 ;;
+        bad*)  echo "$p: Test.Marker FOUND"; [[ $rc == 0 ]] && rc=1 ;;
+        *)     echo "$p: OK" ;;
+    esac
+done < "$list"
+exit $rc"""
+
+
+def test_gone_is_not_a_gap(b):
+    b.add("a", "gone1", "gone 2", "sub/gone3")
+    b.mock("clamdscan", VANISH)
+    b.run(parallel=True)
+    b.has("clean")
+    b.lacks("incomplete", "code")
+    b.count("scanned", (1, 4))
+    b.count("errors", (0,))
+    assert re.search(re.escape(b.t["vanished"]) + r"\s+3 ", b.out)
+    log = b.logs()[0].read_text()
+    assert "gone 2" in log and "Can't access" not in log
+
+
+def test_gone_serial(b):
+    b.add("a", "b")
+    b.mock("clamscan", """rm "$D/files/a"
+echo "$D/files/a: No such file or directory"
+echo "WARNING: $D/files/a: Can't access file"
+echo "$D/files/b: OK"
+exit 2""")
+    b.run()
+    b.has("clean")
+    b.count("scanned", (1, 2))
+    log = b.logs()[0].read_text()
+    assert log.count("files/a") == 1, log
+
+
+def test_gone_does_not_hide_other_problems(b):
+    b.add("a", "gone")
+    b.mock("clamdscan", VANISH.replace("*)     echo", '*) [[ ${p##*/} == a ]] && echo "ERROR: strange"; echo'))
+    b.run(parallel=True)
+    b.has("incomplete")
+    b.mock("clamdscan", VANISH.replace("exit $rc", "exit 139"))
+    b.add("gone")
+    b.run(parallel=True)
+    b.has("incomplete", "code")
+
+
+def test_gone_explains_only_its_own_chunk(b):
+    b.add("a", "gone")
+    b.config["CHUNK_SIZE"] = "1"
+    b.mock("clamdscan", VANISH.replace("exit $rc", "exit 2"))
+    b.run(parallel=True)
+    b.has("incomplete", "code")
+
+
+def test_gone_and_found(b):
+    b.add("gone", "bad", "a")
+    b.mock("clamdscan", VANISH)
+    b.run(parallel=True)
+    b.has("found")
+    b.count("scanned", (2, 3))
+    assert b.t["incomplete"].split()[-1] not in b.out
+
+
+def test_gone_all_files(b):
+    b.add("gone1", "gone2")
+    b.mock("clamdscan", VANISH)
+    b.run(parallel=True)
+    b.has("failed")
+    b.lacks("clean")
+
+
+def test_gone_only_for_known_messages(b):
+    # Cutting at the last ": " yields a path here that never existed.
+    b.add("a", "b")
+    b.mock("clamdscan", CLAMD + """echo "$D/files/a: OK"
+echo "$D/files/b: lstat() failed: Permission denied. ERROR"
+exit 2""")
+    b.run(parallel=True)
+    b.has("incomplete")
+    b.count("errors", (1,))
+
+
+def test_gone_directory_locked_meanwhile(b):
+    # The file is still there, we just cannot see it any more.
+    b.add("a", "sub/x")
+    b.mock("clamdscan", CLAMD + """chmod 000 "$D/files/sub"
+echo "$D/files/a: OK"
+echo "ERROR: Can't access file $D/files/sub/x"
+exit 2""")
+    b.run(parallel=True)
+    b.has("incomplete")
+    b.count("errors", (1,))
+
+
+def test_gone_filesystem_unmounted(b):
+    # A USB drive that is unplugged takes all its files with it.
+    b.add("a", "my stick/gone1", "my stick/sub/gone2", "stick/gone3")
+    (b.d / "mounts").write_text(f"25 1 8:1 / / rw\n26 1 8:2 / {b.files}/my\\040stick rw\n27 1 8:3 / /other rw\n")
+    b.mock("awk", """[[ ${@: -1} == /proc/self/mountinfo ]] || exec /usr/bin/awk "$@"
+/usr/bin/awk "${@:1:$#-1}" "$D/mounts" """)
+    b.mock("clamdscan", VANISH.replace("rc=0\n", 'rc=0; sed -i "/8:[23]/d" "$D/mounts"\n', 1))
+    b.run(parallel=True)
+    b.has("incomplete", "unmounted")
+    b.lacks("clean")
+    b.count("unmounted", (2,))
+    assert re.search(re.escape(b.t["vanished"]) + r"\s+1 ", b.out)
+
+
+# --- files above the limit of clamd ------------------------------------------------------------------------------
+
+MB = 1 << 20
+FLAGS = "--stdout --alert-exceeds-max=yes --max-filesize=2000M --max-scansize=2000M"
+
+
+def separate_scanners(b):
+    """Lets each stand-in keep its own list of the files it was given."""
+    for name in ("clamscan", "clamdscan"):
+        b.mock(name, SCANNER.replace("$D/paths", f"$D/{name}.paths").replace("$D/calls", f"$D/{name}.calls"))
+
+
+def files_of(b, scanner):
+    path = b.d / f"{scanner}.paths"
+    return sorted(Path(p).name for p in path.read_text().splitlines()) if path.exists() else []
+
+
+def test_size_second_scan(b):
+    separate_scanners(b)
+    b.add("small")
+    b.add_sized("exactly", 25 * MB)
+    b.add_sized("above", 25 * MB + 1)
+    b.add_sized("large", 300 * MB)
+    b.run(parallel=True)
+    b.has("clean", "limit")
+    b.count("scanned", (4, 4))
+    assert files_of(b, "clamdscan") == ["exactly", "small"]
+    assert files_of(b, "clamscan") == ["above", "large"]
+    assert FLAGS in (b.d / "clamscan.calls").read_text()
+
+
+def test_size_declined(b):
+    separate_scanners(b)
+    b.add("small")
+    b.add_sized("large", 26 * MB)
+    b.run(parallel=True, big="n")
+    b.has("incomplete", "above")
+    b.lacks("clean")
+    b.count("scanned", (1, 2))
+    assert files_of(b, "clamdscan") == ["small"] and not files_of(b, "clamscan")
+    assert str(b.files / "large") in b.logs()[0].read_text()
+
+
+def test_size_only_large_files(b):
+    separate_scanners(b)
+    b.add_sized("large", 26 * MB)
+    b.run(parallel=True)
+    b.has("clean")
+    assert files_of(b, "clamscan") == ["large"] and not files_of(b, "clamdscan")
+    b.run(parallel=True, big="n")
+    b.has("failed")
+    b.lacks("clean", "nothing")
+
+
+def test_size_second_scan_only_reports(b):
+    b.add("bad", content="MARKER")
+    b.add_sized("large", 26 * MB, content="MARKER")
+    b.run(parallel=True, action="2")
+    b.has("found")
+    b.count("hits", (2,))
+    b.count("not_moved", (1,))
+    assert (b.files / "large").exists() and not (b.files / "bad").exists()
+
+
+def test_size_second_scan_fails(b):
+    b.add("a")
+    b.add_sized("large", 26 * MB)
+    b.mock("clamscan", 'echo "ERROR: Malformed database"\nexit 2')
+    b.run(parallel=True)
+    b.has("incomplete", "code")
+    b.count("scanned", (1, 2))
+
+
+def test_size_too_large_for_clamav(b):
+    b.add("a")
+    b.add_sized("large", 2000 * MB)
+    b.add_sized("huge", 2000 * MB + 1)
+    b.mock("clamscan", 'for a; do [[ $a == --file-list=* ]] && list=${a#*=}; done\ncat "$list" >> "$D/paths"\nsed "s/$/: OK/" "$list"')
+    b.run()
+    b.has("incomplete", "huge")
+    b.paths("files/a", "files/large")
+    assert str(b.files / "huge") in b.logs()[0].read_text()
+
+
+def test_size_which_limit_counts(b):
+    b.add("a")
+    b.add_sized("large", 60 * MB)
+    for conf, limit in {
+        "MaxFileSize 100M\nMaxScanSize 40M\n": 40,
+        "MaxFileSize 41943040\nMaxScanSize 0\n": 40,
+        "#MaxFileSize 1M\n  MaxFileSize\t30m\nMaxScanSize 1G\n": 30,
+        "MaxThreads 3\n": 25,
+        "MaxFileSize 0\nMaxScanSize 0\n": None,
+        "MaxFileSize 4000M\nMaxScanSize 2G\n": None,
+    }.items():
+        b.conf(conf)
+        b.run(parallel=True, big="n" if limit else None)
+        if limit:
+            b.has("incomplete")
+            assert f"{b.t['limit']} {limit} MB" in b.out, conf
+        else:
+            b.has("clean")
+            b.lacks("limit")
+
+
+def test_size_defaults_of_the_installed_version(b):
+    # clamconf fills in what the file leaves open
+    b.add("a")
+    b.conf("MaxThreads 3\n")
+    b.mock("clamconf", """[[ -f $2/clamd.conf ]] && printf 'Config file: clamd.conf\\nMaxScanSize = "419430400"\\nMaxFileSize = "104857600"\\n'""")
+    b.run(parallel=True)
+    assert f"{b.t['limit']} 100 MB" in b.out
+
+
+def test_size_unknown(b):
+    b.add("a")
+    (b.d / "clamd.conf").unlink()
+    b.run(parallel=True)
+    b.has("assumed", "clean")
+
+
+def test_size_configuration_changed_while_running(b):
+    b.add("a")
+    b.conf("MaxFileSize 2000M\nMaxScanSize 2000M\n")
+    b.mock("pgrep", "echo 4711")
+    b.mock("ps", "echo '   1000'")
+    b.run(parallel=True)
+    b.has("stale", "assumed")
+    b.lacks("limit")
+    past = (b.d / "clamd.conf").stat().st_mtime - 2000
+    os.utime(b.d / "clamd.conf", (past, past))
+    b.run(parallel=True, big=None)
+    b.has("clean")
+    b.lacks("stale", "limit")
+
+
+# --- "Heuristics.Limits.Exceeded" is not a virus --------------------------------------------------------------------
+
+def test_limit_exceeded_is_not_a_detection(b):
+    b.add("a", "b.zip")
+    b.mock("clamscan", """echo "$D/files/a: OK"
+echo "$D/files/b.zip: Heuristics.Limits.Exceeded.MaxFiles FOUND"
+exit 1""")
+    b.run()
+    b.has("incomplete", "limited")
+    b.lacks("found", "code")
+    b.count("hits", (0,))
+    b.count("scanned", (1, 2))
+    assert "(MaxFiles): " + str(b.files / "b.zip") in b.logs()[0].read_text()
+
+
+def test_limit_in_a_file_name_does_not_hide_a_detection(b):
+    b.add("x: Heuristics.Limits.Exceeded.MaxFiles FOUND", content="MARKER")
+    b.run()
+    b.has("found")
+    b.count("hits", (1,))
+
+
+def test_limit_alert_never_together_with_moving(b):
+    b.add("a")
+    b.run()
+    assert "--alert-exceeds-max=yes" in b.calls()
+    (b.d / "calls").unlink()
+    b.run(action="2")
+    assert "--move" in b.calls() and "--alert-exceeds-max" not in b.calls()
+    (b.d / "calls").unlink()
+    # The same setting in clamd.conf cannot be switched off from here.
+    b.conf("MaxFileSize 25M\nMaxScanSize 100M\nAlertExceedsMax yes\n")
+    b.run(parallel=True, action="2")
+    b.has("clean")
+    assert "AlertExceedsMax" in b.out and "--move" not in b.calls()
 
 
 # --- runner ----------------------------------------------------------------------------------------------------

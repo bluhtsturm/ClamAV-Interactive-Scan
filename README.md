@@ -49,6 +49,9 @@ Dieses Skript legt eine Bedienoberfläche darüber:
   übersprungen; nicht lesbare Dateien werden gezählt statt verschwiegen.
 * **Ehrliches Ergebnis**: „sauber“ gibt es nur, wenn jede gefundene Datei auch
   geprüft wurde. Sonst heißt es „unvollständig“, mit den Gründen dazu.
+* **Auch große Dateien**: `clamd` überspringt Dateien über seinem Größenlimit
+  (oft 25 MB) und meldet sie trotzdem als „OK“. Das Skript erkennt das und prüft
+  sie auf Wunsch am Ende mit `clamscan`.
 * **Btrfs-tauglich**: Subvolumes desselben Dateisystems (z. B. `/home`, `/var`
   unter Fedora und openSUSE) werden automatisch mitgescannt.
 * **Automatische Vorbereitung**: Signatur-Update, Start von `clamd` (Dienstnamen
@@ -61,7 +64,7 @@ Dieses Skript legt eine Bedienoberfläche darüber:
 
 ```
 ====================================
-   ClamAV — interaktiver Scan v1.3.1
+   ClamAV — interaktiver Scan v1.3.2
 ====================================
 1) Internes System scannen (/)
 2) Externes Laufwerk scannen
@@ -141,7 +144,11 @@ Das Skript führt durch folgende Fragen:
    Daemon antwortet. Schlägt das fehl, wird automatisch auf `clamscan`
    zurückgefallen.
 5. **Parallele Verbindungen** (nur `clamdscan`): Vorgabe ist `nproc`.
-6. **Auch eingehängte Dateisysteme?** Ohne diese Option bleibt der Scan per
+6. **Größere Dateien am Ende mit `clamscan` prüfen?** Nur bei `clamdscan`, und
+   nur, wenn dessen Limit unter 2000 MB liegt. Dieser Nachscan meldet Funde nur,
+   er verschiebt und löscht nichts, und braucht zusätzlich gut 1 GB RAM. Ohne ihn
+   zählen diese Dateien als Lücke.
+7. **Auch eingehängte Dateisysteme?** Ohne diese Option bleibt der Scan per
    `-xdev` auf dem Dateisystem des Startpfads — eine separate `/home`-Partition
    oder ein USB-Stick wird dann **nicht** mitgescannt. Eingehängte Btrfs-Subvolumes
    **desselben** Dateisystems (Standard bei Fedora und openSUSE: `/home`, `/var`,
@@ -198,6 +205,8 @@ Am Kopf des Skripts:
 | `SNAPSHOT_PATHS`  | `/.snapshots` | Snapshot-Bäume (snapper), werden übersprungen*                 |
 | `PSEUDO_PATHS`    | `/proc /sys /dev /run /snap` | Pseudo-Dateisysteme, nie scannen                |
 | `REMOVABLE_PATHS` | `/run/media` | Ausnahme davon: hier hängen USB-Laufwerke                       |
+| `CLAMD_CONFS`     | siehe Skript | mögliche Orte der `clamd.conf`; die erste lesbare zählt         |
+| `MAX_FILE_MB`     | `2000`   | größte Datei für `clamscan`. Mehr kann ClamAV nicht (Grenze knapp unter 2 GiB) |
 
 \* Beginnt ein Scan **innerhalb** eines solchen Pfads (oder in der Quarantäne),
 wird er trotzdem gescannt — die ausdrückliche Wahl hat Vorrang. Für
@@ -222,8 +231,8 @@ EXCLUDE_PATHS=(
 
 * **Protokoll:** `~/clamav_scan_JJJJMMTT_HHMMSS.log` — Kopfzeilen mit Pfad,
   Umfang (inkl. Btrfs-Subvolumes), Scanner, Flags, Dateizahl und übersprungenen
-  Dateien, danach alle Funde und Lesefehler sowie eine
-  Zusammenfassung mit Ergebnis. Existiert der Name schon, wird `_2`, `_3` …
+  Dateien, danach alle Funde, Lesefehler, verschwundenen und zu großen Dateien
+  sowie eine Zusammenfassung mit Ergebnis. Existiert der Name schon, wird `_2`, `_3` …
   angehängt. Wird nach dem Lauf dem aufrufenden Benutzer übereignet, auch
   wenn das Skript unter `sudo` oder `doas` lief.
 * **Quarantäne:** `~/clamav_quarantine`, Rechte `700`. Der Ordner wird bei
@@ -244,18 +253,22 @@ Der Exit-Code des Scanners steht in der Zusammenfassung und im Protokoll:
 | ---- | ----------------------------------------------------- |
 | `0`  | nichts gefunden                                       |
 | `1`  | Schadsoftware gefunden                                |
-| `2`  | Fehler (u. a. nicht lesbare Dateien, abgebrochene Pakete) |
+| `2`  | Fehler (u. a. nicht lesbare oder verschwundene Dateien, abgebrochene Pakete) |
 
 Er allein entscheidet aber nicht über das Ergebnis, denn er kennt z. B. keine
 Dateien, die schon beim Erfassen nicht lesbar waren:
 
 | Ergebnis                               | Bedeutung                                  |
 | -------------------------------------- | ------------------------------------------ |
-| sauber                                 | jede gefundene Datei geprüft, kein Fund    |
+| sauber                                 | jede gefundene Datei geprüft, kein Fund*   |
 | unvollständig                          | kein Fund, aber nicht alles wurde geprüft  |
 | fehlgeschlagen                         | keine einzige Datei wurde geprüft          |
 | Schadsoftware gefunden                 | mindestens ein Fund, alles geprüft         |
 | Schadsoftware gefunden (Scan unvollständig) | Funde **und** Lücken — Funde gehen vor |
+
+\* Dateien, die während des Scans gelöscht oder verschoben wurden, zählen nicht
+als Lücke, werden aber als „Verschwunden“ genannt. Fehlen sie, weil ihr Laufwerk
+abgezogen oder ausgehängt wurde, ist das Ergebnis „unvollständig“.
 
 Die Gründe stehen jeweils darunter und im Protokoll. Das Skript selbst endet
 mit `0`, nach Strg+C mit `130`.
@@ -277,6 +290,21 @@ Typisch bei Wine-/Proton-/Steam-Bäumen und sehr großen Archiven. Optionen:
 betroffene Pfade in `EXCLUDE_PATHS` aufnehmen, `STALL_TIMEOUT` erhöhen,
 `CHUNK_SIZE` verkleinern oder in `clamd.conf` die Limits (`MaxScanSize`,
 `MaxFileSize`, `MaxRecursion`, `MaxFiles`) anpassen.
+
+**„über dem Limit von clamd, nicht geprüft“**
+Entweder den Nachscan mit `clamscan` bestätigen oder das Limit dauerhaft anheben.
+Es gilt der kleinere der beiden Werte, und erst nach einem Neustart des Dienstes
+(Pfad und Dienstname wie unter Debian/Ubuntu):
+
+```bash
+sudo sed -i.bak -E 's/^(MaxFileSize|MaxScanSize) .*/\1 2000M/' /etc/clamav/clamd.conf
+sudo systemctl restart clamav-daemon
+```
+
+**„für ClamAV zu groß“**
+Dateien über 2000 MB kann ClamAV nicht prüfen, etwa Festplatten-Images oder
+Filme. Wer sie bewusst auslassen will, trägt sie oder ihren Ordner in
+`EXCLUDE_PATHS` ein. Aktive Auslagerungsdateien werden immer ausgelassen.
 
 **Viele Lesefehler / übersprungene Dateien**
 Ohne `sudo` sind die meisten Systemdateien nicht lesbar. Was schon beim Erfassen
@@ -315,8 +343,12 @@ Scan über die Schätzung hinaus.
   (Einschränkung von ClamAV, nicht des Skripts). Solche Dateien werden
   übersprungen, gezählt und im Ergebnis genannt.
 * Kein Echtzeitschutz — das Skript ist ein On-Demand-Scanner.
-* `clamdscan` nutzt die Limits aus `clamd.conf`; die Optionen `--max-filesize`
-  und `--max-scansize` gelten nur im `clamscan`-Modus.
+* `clamdscan` nutzt die Limits aus `clamd.conf`. Das Skript berücksichtigt die
+  Dateigröße. Archive mit zu viel Inhalt und Dateien, die zu lange dauern
+  (`MaxFiles`, `MaxRecursion`, `MaxScanTime`), meldet `clamd` dagegen nur, wenn
+  dort `AlertExceedsMax yes` steht — sonst gelten sie als geprüft. Im
+  `clamscan`-Modus und im Nachscan ist das eingeschaltet, außer wenn Funde
+  verschoben oder gelöscht werden: Dann träfe es auch diese Dateien.
 * Die Restzeit ist eine Hochrechnung aus dem bisherigen Tempo, keine Garantie.
 * Nur eingehängte Btrfs-Subvolumes werden automatisch mitgescannt; ZFS-Datasets
   oder bcachefs-Subvolumes zählen weiterhin als eigene Dateisysteme.
@@ -363,6 +395,9 @@ This script puts a usable front-end on top:
   skipped; unreadable files are counted instead of silently dropped.
 * **Honest result**: "clean" is only reported if every file found was actually
   checked. Otherwise the result is "incomplete", together with the reasons.
+* **Large files, too**: `clamd` skips files above its size limit (often 25 MB)
+  and reports them as "OK" all the same. The script notices this and, if you
+  want, checks them with `clamscan` at the end.
 * **Btrfs-aware**: subvolumes of the same filesystem (e.g. `/home`, `/var` on
   Fedora and openSUSE) are included automatically.
 * **Automatic preparation**: signature update, starting `clamd` (service names of
@@ -375,7 +410,7 @@ This script puts a usable front-end on top:
 
 ```
 ====================================
-   ClamAV — interactive scan v1.3.1
+   ClamAV — interactive scan v1.3.2
 ====================================
 1) Scan the internal system (/)
 2) Scan an external drive
@@ -452,7 +487,11 @@ The script walks you through these questions:
 4. **Use `clamdscan`?** Starts `clamd` if needed and waits until the daemon
    answers. If that fails it falls back to `clamscan` automatically.
 5. **Parallel connections** (`clamdscan` only): defaults to `nproc`.
-6. **Also scan mounted filesystems?** Without this the scan stays on the
+6. **Check larger files with `clamscan` at the end?** Only with `clamdscan`, and
+   only if its limit is below 2000 MB. This second scan merely reports
+   detections, it does not move or delete anything, and needs a good 1 GB of
+   additional RAM. Without it these files count as a gap.
+7. **Also scan mounted filesystems?** Without this the scan stays on the
    filesystem of the starting path via `-xdev` — a separate `/home` partition or
    a USB stick is then **not** included. Mounted Btrfs subvolumes of the **same**
    filesystem (the default on Fedora and openSUSE: `/home`, `/var`, `/opt` …)
@@ -508,6 +547,8 @@ At the top of the script:
 | `SNAPSHOT_PATHS`| `/.snapshots` | snapshot trees (snapper), skipped*                         |
 | `PSEUDO_PATHS`  | `/proc /sys /dev /run /snap` | pseudo filesystems, never scanned           |
 | `REMOVABLE_PATHS` | `/run/media` | the exception: USB drives are mounted here                |
+| `CLAMD_CONFS`     | see script | possible places of `clamd.conf`; the first readable one counts |
+| `MAX_FILE_MB`     | `2000`   | largest file for `clamscan`. ClamAV cannot do more (its limit is just below 2 GiB) |
 
 \* A scan that starts **inside** such a path (or inside the quarantine) still
 scans it — the explicit choice wins. This does not apply to `PSEUDO_PATHS`: a
@@ -532,8 +573,8 @@ EXCLUDE_PATHS=(
 
 * **Log:** `~/clamav_scan_YYYYMMDD_HHMMSS.log` — header with path, scope
   (including Btrfs subvolumes), scanner, flags, file count and skipped files,
-  then every detection and read error plus a summary with the result. If the
-  name is already taken, `_2`, `_3` … is appended. Ownership is handed to the
+  then every detection, read error, vanished and oversized file plus a summary
+  with the result. If the name is already taken, `_2`, `_3` … is appended. Ownership is handed to the
   calling user after the run, even when the script ran under `sudo` or `doas`.
 * **Quarantine:** `~/clamav_quarantine`, mode `700`. Later scans skip this
   folder automatically.
@@ -549,22 +590,26 @@ EXCLUDE_PATHS=(
 
 The scanner's exit code is shown in the summary and written to the log:
 
-| Code  | Meaning                                        |
-| ----- | ---------------------------------------------- |
-| `0`   | nothing found                                  |
-| `1`   | malware found                                  |
-| `2`   | errors (e.g. unreadable files, aborted chunks) |
+| Code  | Meaning                                                    |
+| ----- | ---------------------------------------------------------- |
+| `0`   | nothing found                                              |
+| `1`   | malware found                                              |
+| `2`   | errors (e.g. unreadable or vanished files, aborted chunks) |
 
 It does not decide the result on its own, because it knows nothing about files
 that were already unreadable while collecting, for example:
 
 | Result                          | Meaning                                        |
 | ------------------------------- | ---------------------------------------------- |
-| clean                           | every file found was checked, no detection     |
+| clean                           | every file found was checked, no detection*    |
 | incomplete                      | no detection, but not everything was checked   |
 | failed                          | not a single file was checked                  |
 | malware found                   | at least one detection, everything was checked |
 | malware found (scan incomplete) | detections **and** gaps — detections go first  |
+
+\* Files that were deleted or moved during the scan do not count as a gap, but
+are listed as "Vanished". If they are missing because their drive was unplugged
+or unmounted, the result is "incomplete".
 
 The reasons are listed below the result and in the log. The script itself exits
 with `0`, or with `130` after Ctrl+C.
@@ -586,6 +631,21 @@ Typical for Wine/Proton/Steam trees and very large archives. Options: add the
 affected paths to `EXCLUDE_PATHS`, raise `STALL_TIMEOUT`, lower `CHUNK_SIZE`, or
 adjust the limits in `clamd.conf` (`MaxScanSize`, `MaxFileSize`, `MaxRecursion`,
 `MaxFiles`).
+
+**"above the limit of clamd, not checked"**
+Either accept the second scan with `clamscan` or raise the limit permanently. The
+smaller of the two values applies, and only after a restart of the service (path
+and service name as on Debian/Ubuntu):
+
+```bash
+sudo sed -i.bak -E 's/^(MaxFileSize|MaxScanSize) .*/\1 2000M/' /etc/clamav/clamd.conf
+sudo systemctl restart clamav-daemon
+```
+
+**"too large for ClamAV"**
+ClamAV cannot check files above 2000 MB, such as disk images or movies. To leave
+them out on purpose, add them or their directory to `EXCLUDE_PATHS`. Active swap
+files are always left out.
 
 **Lots of read errors / skipped files**
 Without `sudo` most system files are unreadable. Whatever is unreadable while
@@ -624,8 +684,12 @@ estimated.
   limitation, not one of this script). Such files are skipped, counted and
   mentioned in the result.
 * No real-time protection — this is an on-demand scanner.
-* `clamdscan` uses the limits from `clamd.conf`; the options `--max-filesize`
-  and `--max-scansize` only apply in `clamscan` mode.
+* `clamdscan` uses the limits from `clamd.conf`. The script takes the file size
+  into account. Archives with too much in them and files that take too long
+  (`MaxFiles`, `MaxRecursion`, `MaxScanTime`), however, are only reported by
+  `clamd` if that file says `AlertExceedsMax yes` — otherwise they count as
+  checked. In `clamscan` mode and in the second scan this is switched on, except
+  when detections are moved or deleted: it would affect these files as well.
 * The remaining time is an extrapolation from the speed so far, not a promise.
 * Only mounted Btrfs subvolumes are included automatically; ZFS datasets or
   bcachefs subvolumes still count as separate filesystems.

@@ -8,6 +8,33 @@
 
 ## Deutsch
 
+### 1.3.2
+
+**Große Dateien galten als geprüft, waren es aber nicht**
+
+* `clamd` überspringt Dateien, die größer sind als `MaxFileSize` oder
+  `MaxScanSize` (unter Debian und Ubuntu 25 MB), und meldet sie als „OK“. Das
+  Skript liest das Limit jetzt aus, nennt es vor dem Scan und bietet an, diese
+  Dateien am Ende mit `clamscan` zu prüfen. Der Nachscan meldet Funde nur. Ohne
+  ihn ist das Ergebnis „unvollständig“, und die Dateien stehen im Protokoll.
+* Wurde `clamd.conf` geändert, ohne `clamd` neu zu starten, weist das Skript
+  darauf hin und verlässt sich nicht auf die neuen Werte.
+* Im `clamscan`-Modus gilt jetzt eine Grenze von 2000 MB statt 1000 MB. Was
+  darüber liegt, kann ClamAV nicht prüfen und zählt als Lücke.
+* `Heuristics.Limits.Exceeded` gilt nicht mehr als Fund, sondern als „nicht
+  vollständig geprüft“. Steht `AlertExceedsMax` in `clamd.conf`, wird nur
+  gemeldet, damit solche Dateien nicht verschoben oder gelöscht werden.
+
+**Gelöschte Dateien sind keine Lesefehler mehr**
+
+* Dateien, die während des Scans verschwinden, werden getrennt gezählt und machen
+  das Ergebnis nicht mehr „unvollständig“. Auf einem laufenden Server war
+  „sauber“ sonst praktisch unerreichbar. Ausnahme: Wurde ihr Laufwerk abgezogen
+  oder ausgehängt, bleibt der Scan „unvollständig“.
+* „Geprüfte Dateien“ zählt nur noch, was wirklich geprüft wurde — bisher waren
+  Lesefehler darin enthalten.
+* Aktive Auslagerungsdateien werden ausgelassen.
+
 ### 1.3.1
 
 **„Sauber“ heißt jetzt: Jede gefundene Datei wurde geprüft**
@@ -110,6 +137,33 @@ Erste veröffentlichte Version.
 <a id="english"></a>
 
 ## English
+
+### 1.3.2
+
+**Large files counted as checked, but were not**
+
+* `clamd` skips files that are larger than `MaxFileSize` or `MaxScanSize` (25 MB
+  on Debian and Ubuntu) and reports them as "OK". The script now reads this
+  limit, names it before the scan and offers to check these files with
+  `clamscan` at the end. This second scan merely reports detections. Without it
+  the result is "incomplete", and the files are listed in the log.
+* If `clamd.conf` was changed without restarting `clamd`, the script says so and
+  does not rely on the new values.
+* In `clamscan` mode the limit is now 2000 MB instead of 1000 MB. ClamAV cannot
+  check anything above that, so it counts as a gap.
+* `Heuristics.Limits.Exceeded` no longer counts as a detection but as "not
+  checked completely". If `AlertExceedsMax` is set in `clamd.conf`, detections
+  are only reported, so that such files are not moved or deleted.
+
+**Deleted files are no longer read errors**
+
+* Files that vanish during the scan are counted separately and no longer make the
+  result "incomplete". On a live server "clean" was practically out of reach
+  otherwise. The exception: if their drive was unplugged or unmounted, the scan
+  remains "incomplete".
+* "Files scanned" only counts what was really checked — so far it included read
+  errors.
+* Active swap files are left out.
 
 ### 1.3.1
 
